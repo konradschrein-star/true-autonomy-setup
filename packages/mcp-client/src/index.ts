@@ -8,7 +8,7 @@ import { z } from 'zod';
  * Drop into Claude Code, Codex, Antigravity, Cursor, or any MCP host with:
  *   TRUE_AUTONOMY_URL=https://autonomy.example.com
  *   TRUE_AUTONOMY_API_KEY=ta_live_...
- *   TRUE_AUTONOMY_OWNER_NAME=Konrad   (optional; defaults to "Owner")
+ *   TRUE_AUTONOMY_OWNER_NAME=Alex     (optional; defaults to "Owner")
  */
 const baseUrl = (process.env.TRUE_AUTONOMY_URL ?? 'http://127.0.0.1:7940').replace(/\/$/, '');
 const apiKey = process.env.TRUE_AUTONOMY_API_KEY ?? '';

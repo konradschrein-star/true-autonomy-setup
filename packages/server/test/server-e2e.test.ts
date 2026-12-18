@@ -72,7 +72,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     await pgClient.close();
   });
 
-  async function signupAndCreateApiKey(ownerDisplayName = 'Konrad') {
+  async function signupAndCreateApiKey(ownerDisplayName = 'Alex') {
     const signupRes = await runtime.app.request('/v1/auth/signup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -96,7 +96,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
         Authorization: `Bearer ${signup.token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ label: 'ai-os-prod' }),
+      body: JSON.stringify({ label: 'prod-worker' }),
     });
     expect(keyRes.status).toBe(201);
     const key = (await keyRes.json()) as { plaintextKey: string };
@@ -116,9 +116,9 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     });
     expect(unauth.status).toBe(401);
 
-    const { apiKey } = await signupAndCreateApiKey('Konrad');
+    const { apiKey } = await signupAndCreateApiKey('Alex');
 
-    // MCP tools/list interpolates "Konrad" cleanly and exposes zero internal terms
+    // MCP tools/list interpolates "Alex" cleanly and exposes zero internal terms
     const mcpListRes = await runtime.app.request('/mcp', {
       method: 'POST',
       headers: {
@@ -129,7 +129,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     });
     expect(mcpListRes.status).toBe(200);
     const mcpListText = await mcpListRes.text();
-    expect(mcpListText).toContain('Contact Konrad directly');
+    expect(mcpListText).toContain('Contact Alex directly');
     expect(mcpListText).not.toContain('hq_agent');
     expect(mcpListText).not.toContain('vetted_contractor');
 
@@ -154,14 +154,14 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
       status: string;
       directive?: { type: string; message: string };
     };
-    expect(reply.owner_name).toBe('Konrad');
+    expect(reply.owner_name).toBe('Alex');
     expect(reply.status).toBe('directive_ready');
     expect(reply.directive?.type).toBe('approved');
     expect(reply.directive?.message).toBe('Yes, go ahead and publish the report.');
   });
 
   it('routes critical Agent Refusal to Owner via Telegram + Bark and supports Telegram /kill emergency stop', async () => {
-    const { sessionToken, tenant, apiKey } = await signupAndCreateApiKey('Konrad');
+    const { sessionToken, tenant, apiKey } = await signupAndCreateApiKey('Alex');
 
     // Configure Telegram & Bark channels
     await runtime.app.request('/v1/cockpit/channels', {
@@ -169,7 +169,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
       headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         kind: 'telegram',
-        label: 'Konrad TG',
+        label: 'Owner TG',
         config: { botToken: 'fake-bot', chatId: '123456' },
       }),
     });
@@ -178,7 +178,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
       headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         kind: 'bark',
-        label: 'Konrad iPhone Bark',
+        label: 'Owner iPhone Bark',
         routingRole: 'owner_critical',
         config: { endpointUrl: 'https://api.day.app/push', deviceKey: 'dev-key' },
       }),
@@ -215,7 +215,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     });
     expect(killRes.status).toBe(200);
 
-    // Waiting worker polls and immediately receives terminate_task from Konrad
+    // Waiting worker polls and immediately receives terminate_task from Alex
     const pollRes = await runtime.app.request(`/v1/owner/requests/${refusalReply.request_id}`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
@@ -307,7 +307,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
   });
 
   it('auto-escalates Specialist SLA breach to Owner and supports Cockpit simulator + full CRUD delete/revoke', async () => {
-    const { sessionToken, tenant, apiKey } = await signupAndCreateApiKey('Konrad');
+    const { sessionToken, tenant, apiKey } = await signupAndCreateApiKey('Alex');
 
     // Wire Telegram channel + Specialist with 10-min SLA
     const tgChRes = await runtime.app.request('/v1/cockpit/channels', {

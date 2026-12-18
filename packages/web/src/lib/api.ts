@@ -2,7 +2,7 @@ export function resolveApiBase(): string {
   if (typeof window !== 'undefined') {
     const envUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
     if (envUrl) return envUrl;
-    // Same-origin behind nginx reverse proxy in production (e.g. https://autonomy.schreinercontentsystems.com)
+    // Same-origin behind nginx reverse proxy in production (e.g. https://autonomy.example.com)
     if (window.location.port !== '7941' && window.location.port !== '3000') {
       return window.location.origin;
     }

@@ -1,8 +1,13 @@
 {
-  "name": "@true-autonomy/mcp-client",
+  "name": "true-autonomy-mcp",
   "version": "0.1.0",
-  "private": true,
+  "description": "Zero-knowledge stdio MCP bridge exposing the Opaque Owner Facade (contact_owner, check_owner_reply, cancel_owner_request) for True Autonomy.",
+  "license": "MIT",
+  "private": false,
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "bin": {
     "true-autonomy-mcp": "./dist/index.js"
   },

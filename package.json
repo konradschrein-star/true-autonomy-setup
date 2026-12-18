@@ -8,6 +8,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "setup": "node scripts/setup.mjs",
     "dev:server": "pnpm --filter @true-autonomy/server dev",
     "dev:web": "pnpm --filter @true-autonomy/web dev",
     "build": "pnpm -r build",

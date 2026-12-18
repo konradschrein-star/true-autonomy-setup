@@ -4,7 +4,7 @@ status: accepted
 
 # 0001: Opaque Owner Facade on the External Agent Interface
 
-Every external worker agent (Claude Code, Codex, Antigravity, AI OS, TubeAPI, Content Forge, or any MCP/HTTP caller) interacts exclusively with a minimal, authoritative **Owner Facade** (`contact_owner`, `check_owner_reply`, `cancel_owner_request`) interpolated with the tenant's configurable `owner_display_name` (defaulting to `"Owner"`). Internal resolution tiers (`hq_agent`, `specialist`, `owner`), policy rules, SOP contents, specialist identities, and routing states are never exposed across the external interface.
+Every external worker agent (Claude Code, Codex, Antigravity, Cursor, or any custom MCP/HTTP orchestrator) interacts exclusively with a minimal, authoritative **Owner Facade** (`contact_owner`, `check_owner_reply`, `cancel_owner_request`) interpolated with the tenant's configurable `owner_display_name` (defaulting to `"Owner"`). Internal resolution tiers (`hq_agent`, `specialist`, `owner`), policy rules, SOP contents, specialist identities, and routing states are never exposed across the external interface.
 
 ## Considered Options
 

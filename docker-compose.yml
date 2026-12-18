@@ -17,5 +17,49 @@ services:
       timeout: 5s
       retries: 10
 
+  server:
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:7940}
+    container_name: true-autonomy-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 7940
+      DATABASE_URL: postgres://true_autonomy:${POSTGRES_PASSWORD:-change-me-in-env}@postgres:5432/true_autonomy
+      MASTER_KEK_HEX: ${MASTER_KEK_HEX}
+      SESSION_SECRET: ${SESSION_SECRET}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:7941}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:7940}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-multi_tenant}
+      NOVNC_ASSETS_DIR: /usr/share/novnc
+      NOVNC_ALLOWED_ORIGINS: ${NOVNC_ALLOWED_ORIGINS:-http://localhost:7941,http://127.0.0.1:7941}
+      ENABLE_JOB_WORKERS: ${ENABLE_JOB_WORKERS:-true}
+    ports:
+      - "127.0.0.1:7940:7940"
+    command: ["pnpm", "--filter", "@true-autonomy/server", "start"]
+
+  web:
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:7940}
+    container_name: true-autonomy-web
+    restart: unless-stopped
+    depends_on:
+      - server
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:7940}
+      API_INTERNAL_URL: http://server:7940
+    ports:
+      - "127.0.0.1:7941:7941"
+    command: ["pnpm", "--filter", "@true-autonomy/web", "exec", "next", "start", "-H", "0.0.0.0", "-p", "7941"]
+
 volumes:
   true_autonomy_pgdata:

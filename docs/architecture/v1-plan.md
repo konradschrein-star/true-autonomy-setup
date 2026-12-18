@@ -15,7 +15,7 @@ True Autonomy operates as a **standalone, multi-tenant, self-hostable trust boun
 flowchart TD
     subgraph External["External Untrusted Callers (Zero Internal Visibility)"]
         W1["Claude Code / Codex / Antigravity"]
-        W2["AI OS v2 / TubeAPI / Content Forge"]
+        W2["Orchestrators (n8n / LangGraph / Custom)"]
         W3["Custom MCP or HTTP Agents"]
     end
 
@@ -75,9 +75,9 @@ flowchart TD
 ```
 
 ### Core Security Invariants
-1. **Opaque Owner Facade ([ADR-0001](../adr/0001-opaque-owner-facade.md)):** Calling **Worker Agents** only ever see the **Owner Display Name** (e.g., `"Owner"` or `"Konrad"`). They never see internal tiers, **Policy Gate** rules, **Standing SOPs**, **Specialist** names, or vault configurations.
+1. **Opaque Owner Facade ([ADR-0001](../adr/0001-opaque-owner-facade.md)):** Calling **Worker Agents** only ever see the **Owner Display Name** (e.g., `"Owner"` or `"Alex"`). They never see internal tiers, **Policy Gate** rules, **Standing SOPs**, **Specialist** names, or vault configurations.
 2. **Fail-Closed Isolation:** Every external **Owner Request** is treated as untrusted input. Timeouts, kill-switch trips, unknown vault items, or missing tenant configs always fail closed (`expired`, `halted_by_kill_switch`, or escalated upward) — never auto-approved.
-3. **Zero Workspace Coupling:** AI OS v2, TubeAPI, Content Forge, and any external agent harness integrate exclusively as black-box API/MCP callers using a per-tenant hashed API key. Zero code is shared or imported across repos.
+3. **Zero Workspace Coupling:** External orchestrators and agent harnesses integrate exclusively as black-box API/MCP callers using a per-tenant hashed API key. Zero code is shared or imported across repos.
 4. **Zero Secret Leakage to Workers or VAs:** Passwords and TOTP seeds never enter Postgres metadata, logs, **Owner Directives**, or a **Vetted Contractor**'s browser DOM. Authentication happens via server-side RFB **Blind-Fill** over our managed noVNC proxy.
 
 ---
@@ -209,7 +209,7 @@ Every tenant-scoped table carries `tenant_id UUID NOT NULL REFERENCES tenants(id
    - Standard email/password (Argon2id) + optional GitHub/Google OAuth for Cockpit login; membership roles: `'owner' | 'core_ops'`.
 
 3. **`agent_api_keys`** (external Worker Agent credentials)
-   - `id` (uuid PK), `tenant_id`, `label` (text — e.g. `"ai-os-prod"`, `"claude-code-laptop"`, `"content-forge"`)
+   - `id` (uuid PK), `tenant_id`, `label` (text — e.g. `"prod-orchestrator"`, `"claude-code-laptop"`, `"browser-worker"`)
    - `key_prefix` (text — `ta_live_xxxx`), `key_hash_sha256` (text unique)
    - `webhook_url` (text nullable), `webhook_secret_enc` (bytea nullable)
    - `default_budget_cap_cents` (integer), `revoked_at` (timestamptz nullable), `last_used_at` (timestamptz)
@@ -352,7 +352,7 @@ Every incoming **Owner Request** enters a single PostgreSQL transaction:
 
 ## 5. Opaque Owner-Facade Contract (MCP + REST + Webhooks + `AGENTS.md`)
 
-External **Worker Agents** NEVER see internal tiers, policies, or specialists. Every tool description and reply interpolates the tenant's configured **`owner_display_name`** (e.g., `"Owner"` or `"Konrad"`).
+External **Worker Agents** NEVER see internal tiers, policies, or specialists. Every tool description and reply interpolates the tenant's configured **`owner_display_name`** (e.g., `"Owner"` or `"Alex"`).
 
 ### 5.1 The 3 Verbs (Identical Across MCP `2026-07-28` & REST `/v1/owner/*`)
 
@@ -390,7 +390,7 @@ External **Worker Agents** NEVER see internal tiers, policies, or specialists. E
      ```typescript
      const OwnerReplyOutput = z.object({
        request_id: z.string().uuid(),
-       owner_name: z.string(), // tenant.owner_display_name ("Owner" or "Konrad")
+       owner_name: z.string(), // tenant.owner_display_name ("Owner" or "Alex")
        status: z.enum(['waiting_for_owner', 'directive_ready', 'expired', 'cancelled']),
        poll_after_seconds: z.number().int().optional(),
        directive: z.object({
@@ -462,7 +462,7 @@ When a **Vetted Contractor**, **Owner**, or **Privileged HQ Agent** triggers a B
 ## 7. Channels (Telegram + Bark + Email) & Off-Hours Engine
 
 All channels sit behind a tiny `ChannelAdapter` interface (`sendEscalation`, `sendKillSwitchNotice`):
-- **Telegram (`TelegramChannelAdapter`):** Zero-SDK direct `fetch` client (matching your proven `ai-os-v2` pattern). Supports:
+- **Telegram (`TelegramChannelAdapter`):** Zero-SDK direct `fetch` client. Supports:
   - Per-tenant Bot Token + Owner/Specialist Chat IDs (webhook or long-poll worker).
   - Compact escalation card with urgency tag, summary, refusal badge, **Open noVNC / Portal** link, and inline callback buttons (`Approve`, `Reject`, `Handle Myself`, `Terminate Agent`).
   - Free-text reply to any Telegram escalation message directly becomes the **Owner Directive** message.
@@ -550,4 +550,4 @@ Each phase ships a complete, runnable, seam-tested vertical slice (zero horizont
   - Build Next.js 15 UI strictly on SCS Obsidian/Gallery tokens: Persistent Kill Switch bar, Escalation Inbox & Refusal handler, Zero-Login Specialist Portal with embedded noVNC + Blind-Fill & Google Sign-In stepper + **Hand back to AI**, Policy/Vault/Off-Hours Console, HQ/Channel/MCP-snippet Setup, and Audit Chain Verifier.
   - Multi-tenant auth (signup/login, workspace isolation, self-hosted single-click env toggle) + `docker-compose.yml`.
 - **Phase 6 — Plug-and-Play External Integration Recipes (Zero Repo Coupling):**
-  - Publish concise standalone integration guides (inside `docs/integrations/`) showing how to connect **AI OS v2**, **TubeAPI**, **Content Forge**, **Claude Code**, **Codex**, and **Antigravity** purely via API key + MCP/REST + `AGENTS.md` snippet — keeping True Autonomy 100% independent.
+  - Publish concise standalone integration guides (inside `docs/integrations/`) showing how to connect Claude Code, Codex, Cursor, Antigravity, and custom HTTP orchestrators purely via API key + MCP/REST + `AGENTS.md` snippet — keeping True Autonomy 100% independent.

@@ -24,9 +24,9 @@ describe('Seam S2: EscalationEngine (PGlite real Postgres)', () => {
 
   it('enforces multi-tenant isolation and opaque Owner Facade projection', async () => {
     const tenantA = await engine.createTenant({
-      slug: 'konrad-ops',
-      name: 'Konrad Ops',
-      ownerDisplayName: 'Konrad',
+      slug: 'alex-ops',
+      name: 'Alex Ops',
+      ownerDisplayName: 'Alex',
     });
     const tenantB = await engine.createTenant({
       slug: 'other-co',
@@ -48,7 +48,7 @@ describe('Seam S2: EscalationEngine (PGlite real Postgres)', () => {
     });
 
     // External facade shows ONLY owner_display_name + opaque status
-    expect(created.reply.owner_name).toBe('Konrad');
+    expect(created.reply.owner_name).toBe('Alex');
     expect(created.reply.status).toBe('waiting_for_owner');
     expect(JSON.stringify(created.reply)).not.toContain('specialist');
     expect(JSON.stringify(created.reply)).not.toContain('hq_agent');
@@ -160,7 +160,7 @@ describe('Seam S2: EscalationEngine (PGlite real Postgres)', () => {
     const tenant = await engine.createTenant({
       slug: 'handback-org',
       name: 'Handback Org',
-      ownerDisplayName: 'Konrad',
+      ownerDisplayName: 'Alex',
     });
     const key = await engine.createAgentApiKey(tenant.id, 'worker-captcha');
     const specialist = await engine.createSpecialist(tenant.id, {
@@ -200,7 +200,7 @@ describe('Seam S2: EscalationEngine (PGlite real Postgres)', () => {
 
     const reply = await engine.getOwnerReply(tenant.id, key.id, escalation.id);
     expect(reply?.status).toBe('directive_ready');
-    expect(reply?.owner_name).toBe('Konrad');
+    expect(reply?.owner_name).toBe('Alex');
     expect(reply?.directive?.type).toBe('handled_externally_resume');
     expect(reply?.directive?.message).toBe('CAPTCHA solved, you are logged in now.');
   });
@@ -209,7 +209,7 @@ describe('Seam S2: EscalationEngine (PGlite real Postgres)', () => {
     const tenant = await engine.createTenant({
       slug: 'kill-org',
       name: 'Kill Org',
-      ownerDisplayName: 'Konrad',
+      ownerDisplayName: 'Alex',
     });
     const key = await engine.createAgentApiKey(tenant.id, 'worker-kill');
 

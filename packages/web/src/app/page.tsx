@@ -126,12 +126,12 @@ export default function AuthPage() {
                   required
                   value={workspaceName}
                   onChange={(e) => setWorkspaceName(e.target.value)}
-                  placeholder="Schreiner Operations"
+                  placeholder="Acme Operations"
                 />
               </Field>
               <Field
                 label="Owner display name for agents"
-                hint="External agents believe they are contacting this name directly (for example Konrad or Owner)."
+                hint="External agents believe they are contacting this name directly (for example Alex or Owner)."
               >
                 <Input
                   required

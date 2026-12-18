@@ -415,13 +415,13 @@ export default function SetupPage() {
         <Panel className="p-5 flex flex-col gap-3">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <Key className="h-4 w-4 text-[var(--ac)]" />
-            Connect external agents (AI OS, TubeAPI, Content Forge, Claude, Codex, AGY)
+            Connect external agents (Claude Code, Codex, Cursor, Antigravity, or custom HTTP agents)
           </h2>
 
           <form onSubmit={createApiKey} className="flex gap-2">
             <Input
               required
-              placeholder="Agent label (e.g. ai-os-prod or claude-code)"
+              placeholder="Agent label (e.g. claude-code or prod-worker)"
               value={keyLabel}
               onChange={(e) => setKeyLabel(e.target.value)}
             />
