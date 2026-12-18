@@ -30,6 +30,7 @@ module.exports = {
       cwd: path.join(repoRoot, 'packages/server'),
       script: path.join(repoRoot, 'packages/server/node_modules/.bin/tsx'),
       args: 'src/index.ts',
+      interpreter: 'none',
       env: {
         ...sharedEnv,
         NODE_ENV: 'production',
@@ -44,6 +45,7 @@ module.exports = {
       cwd: path.join(repoRoot, 'packages/web'),
       script: path.join(repoRoot, 'packages/web/node_modules/.bin/next'),
       args: 'start -H 127.0.0.1 -p 7941',
+      interpreter: 'none',
       env: {
         ...sharedEnv,
         NODE_ENV: 'production',
