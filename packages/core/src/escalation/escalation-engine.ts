@@ -51,6 +51,7 @@ const NON_TERMINAL_STATUSES: EscalationStatus[] = [
 export interface EscalationEngineConfig {
   masterKekHex: string;
   now?: () => Date;
+  defaultAllowedRfbHosts?: string[];
 }
 
 export type EscalationRow = typeof escalations.$inferSelect;
@@ -134,12 +135,33 @@ export function projectToOwnerFacade(
  */
 export class EscalationEngine {
   private readonly now: () => Date;
+  private readonly tenantLocks = new Map<string, Promise<void>>();
 
   constructor(
     private readonly db: TrueAutonomyDb,
     private readonly config: EscalationEngineConfig,
   ) {
     this.now = config.now ?? (() => new Date());
+  }
+
+  private async withTenantLock<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tenantLocks.get(tenantId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => {}).then(() => current);
+    this.tenantLocks.set(tenantId, chained);
+
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.tenantLocks.get(tenantId) === chained) {
+        this.tenantLocks.delete(tenantId);
+      }
+    }
   }
 
   async createTenant(input: {
@@ -158,16 +180,18 @@ export class EscalationEngine {
       vaDailySpendCapCents: number;
       allowUnmanagedLinksForVa: boolean;
       defaultTtlSeconds: number;
+      allowedRfbHosts: string[];
     }>;
   }): Promise<TenantRow> {
     const encryptedDek = generateWrappedTenantDek(this.config.masterKekHex);
+    const planTier = input.planTier ?? 'self_hosted';
     const [tenant] = await this.db
       .insert(tenants)
       .values({
         slug: input.slug,
         name: input.name,
         ownerDisplayName: input.ownerDisplayName?.trim() || 'Owner',
-        planTier: input.planTier ?? 'self_hosted',
+        planTier,
         offHoursConfig: input.offHours ?? {
           enabled: false,
           timezone: 'UTC',
@@ -178,9 +202,15 @@ export class EscalationEngine {
       })
       .returning();
 
+    const defaultRfbHosts =
+      input.policyOverrides?.allowedRfbHosts ??
+      this.config.defaultAllowedRfbHosts ??
+      (planTier === 'self_hosted' ? ['127.0.0.1', '::1', '100.64.0.0/10'] : []);
+
     await this.db.insert(tenantPolicySettings).values({
       tenantId: tenant!.id,
       ...input.policyOverrides,
+      allowedRfbHosts: defaultRfbHosts,
     });
 
     await this.db.insert(vaultConfigs).values({
@@ -360,178 +390,215 @@ export class EscalationEngine {
     rawInput: ContactOwnerInput,
   ): Promise<SubmitRequestResult> {
     const input = ContactOwnerInputSchema.parse(rawInput);
-    const { tenant, settings, spend } = await this.loadTenantPolicy(tenantId);
 
-    // 1. Idempotency check
-    const existingRows = await this.db
-      .select()
-      .from(escalations)
-      .where(
-        and(
-          eq(escalations.tenantId, tenantId),
-          eq(escalations.idempotencyKey, input.idempotency_key),
-        ),
-      )
-      .limit(1);
+    return this.withTenantLock(tenantId, async () => {
+      const { tenant, settings, spend } = await this.loadTenantPolicy(tenantId);
 
-    if (existingRows[0]) {
-      const existingSession = await this.db
+      // 1. Idempotency check
+      const existingRows = await this.db
         .select()
-        .from(remoteSessions)
-        .where(eq(remoteSessions.escalationId, existingRows[0].id))
+        .from(escalations)
+        .where(
+          and(
+            eq(escalations.tenantId, tenantId),
+            eq(escalations.idempotencyKey, input.idempotency_key),
+          ),
+        )
         .limit(1);
 
-      return {
-        deduplicated: true,
-        escalation: existingRows[0],
-        remoteSession: existingSession[0] ?? null,
-        portalToken: null,
-        reply: projectToOwnerFacade(existingRows[0], tenant.ownerDisplayName),
-      };
-    }
+      if (existingRows[0]) {
+        const existingSession = await this.db
+          .select()
+          .from(remoteSessions)
+          .where(eq(remoteSessions.escalationId, existingRows[0].id))
+          .limit(1);
 
-    // 2. Deterministic Policy Gate evaluation
-    const now = this.now();
-    const envelope = evaluatePolicyGate(input, settings, spend, now);
-    const expiresAt = new Date(now.getTime() + envelope.ttlSeconds * 1000);
+        return {
+          deduplicated: true,
+          escalation: existingRows[0],
+          remoteSession: existingSession[0] ?? null,
+          portalToken: null,
+          reply: projectToOwnerFacade(existingRows[0], tenant.ownerDisplayName),
+        };
+      }
 
-    let initialStatus: EscalationStatus;
-    let assignedTier: ResolutionTier = envelope.startingTier ?? 'owner';
-    let directiveType: DirectiveType | null = null;
-    let directiveMessage: string | null = null;
-    let resolvedAt: Date | null = null;
+      // 2. Deterministic Policy Gate evaluation
+      const now = this.now();
+      const envelope = evaluatePolicyGate(input, settings, spend, now);
+      const expiresAt = new Date(now.getTime() + envelope.ttlSeconds * 1000);
 
-    if (envelope.killSwitchHalted) {
-      initialStatus = 'halted_by_kill_switch';
-      assignedTier = 'owner';
-      directiveType = 'terminate_task';
-      directiveMessage = `${tenant.ownerDisplayName} has paused all autonomous operations. Stop immediately.`;
-      resolvedAt = now;
-    } else if (envelope.hardDenied) {
-      initialStatus = 'upheld_refusal';
-      assignedTier = 'owner';
-      directiveType = 'refusal_upheld';
-      directiveMessage = `${tenant.ownerDisplayName} declined this request. Do not proceed.`;
-      resolvedAt = now;
-    } else if (assignedTier === 'hq_agent') {
-      initialStatus = 'hq_acting';
-    } else if (assignedTier === 'specialist') {
-      initialStatus = 'awaiting_specialist';
-    } else {
-      initialStatus = 'awaiting_owner';
-    }
+      let initialStatus: EscalationStatus;
+      let assignedTier: ResolutionTier = envelope.startingTier ?? 'owner';
+      let directiveType: DirectiveType | null = null;
+      let directiveMessage: string | null = null;
+      let resolvedAt: Date | null = null;
 
-    const safeContext = scrubSecrets({
-      details: input.details,
-      options: input.options,
-      login_context: input.login_context,
-    });
+      if (envelope.killSwitchHalted) {
+        initialStatus = 'halted_by_kill_switch';
+        assignedTier = 'owner';
+        directiveType = 'terminate_task';
+        directiveMessage = `${tenant.ownerDisplayName} has paused all autonomous operations. Stop immediately.`;
+        resolvedAt = now;
+      } else if (envelope.hardDenied) {
+        initialStatus = 'upheld_refusal';
+        assignedTier = 'owner';
+        directiveType = 'refusal_upheld';
+        directiveMessage = `${tenant.ownerDisplayName} declined this request. Do not proceed.`;
+        resolvedAt = now;
+      } else if (assignedTier === 'hq_agent') {
+        initialStatus = 'hq_acting';
+      } else if (assignedTier === 'specialist') {
+        initialStatus = 'awaiting_specialist';
+      } else {
+        initialStatus = 'awaiting_owner';
+      }
 
-    const [created] = await this.db
-      .insert(escalations)
-      .values({
-        tenantId,
-        apiKeyId,
-        idempotencyKey: input.idempotency_key,
-        kind: input.kind,
-        urgency: input.urgency,
-        status: initialStatus,
-        summary: input.summary,
-        contextJson: safeContext,
-        requestedSpendCents: input.spend_estimate_cents,
-        irreversible: input.irreversible,
-        targetDomain: input.login_context?.target_domain ?? null,
-        loginProvider: input.login_context?.provider ?? null,
-        refusalReason: input.refusal_reason ?? null,
-        policyEnvelopeJson: envelope,
-        assignedTier,
-        directiveType,
-        directiveMessage,
-        callbackWebhookUrl: input.callback_webhook_url ?? null,
-        expiresAt,
-        resolvedAt,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-
-    const escalation = created!;
-
-    // 3. Reserve spend ledger budget atomically if non-terminal & > 0
-    if (
-      input.spend_estimate_cents > 0 &&
-      !envelope.killSwitchHalted &&
-      !envelope.hardDenied
-    ) {
-      await this.db.insert(spendLedgerEntries).values({
-        tenantId,
-        escalationId: escalation.id,
-        tier: assignedTier,
-        amountCents: input.spend_estimate_cents,
-        status: 'reserved',
-        createdAt: now,
+      const safeContext = scrubSecrets({
+        details: input.details,
+        options: input.options,
+        login_context: input.login_context,
       });
-    }
 
-    // 4. Attach Remote Handoff Session if provided & request is live
-    let remoteSession: RemoteSessionRow | null = null;
-    let portalToken: string | null = null;
-    if (input.remote_session && !envelope.killSwitchHalted && !envelope.hardDenied) {
-      portalToken = generateToken(32);
-      const externalUrlEnc =
-        input.remote_session.mode === 'external_link' && input.remote_session.external_url
-          ? encryptTenantSecret(
-              input.remote_session.external_url,
-              tenant.encryptedDek,
-              this.config.masterKekHex,
+      let escalation: EscalationRow;
+      try {
+        const [created] = await this.db
+          .insert(escalations)
+          .values({
+            tenantId,
+            apiKeyId,
+            idempotencyKey: input.idempotency_key,
+            kind: input.kind,
+            urgency: input.urgency,
+            status: initialStatus,
+            summary: input.summary,
+            contextJson: safeContext,
+            requestedSpendCents: input.spend_estimate_cents,
+            irreversible: input.irreversible,
+            targetDomain: input.login_context?.target_domain ?? null,
+            loginProvider: input.login_context?.provider ?? null,
+            refusalReason: input.refusal_reason ?? null,
+            policyEnvelopeJson: envelope,
+            assignedTier,
+            directiveType,
+            directiveMessage,
+            callbackWebhookUrl: input.callback_webhook_url ?? null,
+            expiresAt,
+            resolvedAt,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning();
+        escalation = created!;
+      } catch (err) {
+        const pgCode =
+          (err as { code?: string; cause?: { code?: string } })?.code ??
+          (err as { cause?: { code?: string } })?.cause?.code;
+        if (pgCode === '23505') {
+          const [concurrent] = await this.db
+            .select()
+            .from(escalations)
+            .where(
+              and(
+                eq(escalations.tenantId, tenantId),
+                eq(escalations.idempotencyKey, input.idempotency_key),
+              ),
             )
-          : null;
+            .limit(1);
+          if (concurrent) {
+            const [concurrentSession] = await this.db
+              .select()
+              .from(remoteSessions)
+              .where(eq(remoteSessions.escalationId, concurrent.id))
+              .limit(1);
+            return {
+              deduplicated: true,
+              escalation: concurrent,
+              remoteSession: concurrentSession ?? null,
+              portalToken: null,
+              reply: projectToOwnerFacade(concurrent, tenant.ownerDisplayName),
+            };
+          }
+        }
+        throw err;
+      }
 
-      const [sessionRow] = await this.db
-        .insert(remoteSessions)
-        .values({
+      // 3. Reserve spend ledger budget atomically if non-terminal & > 0
+      if (
+        input.spend_estimate_cents > 0 &&
+        !envelope.killSwitchHalted &&
+        !envelope.hardDenied &&
+        assignedTier !== 'owner'
+      ) {
+        await this.db.insert(spendLedgerEntries).values({
           tenantId,
           escalationId: escalation.id,
-          mode:
-            input.remote_session.mode === 'novnc' ? 'managed_novnc_proxy' : 'external_link',
-          label: input.remote_session.label ?? null,
-          targetHost: input.remote_session.rfb_host ?? null,
-          targetPort: input.remote_session.rfb_port ?? null,
-          externalUrlEnc,
-          portalTokenHash: sha256Hex(portalToken),
-          status: 'pending',
-          expiresAt,
+          tier: assignedTier,
+          amountCents: input.spend_estimate_cents,
+          status: 'reserved',
           createdAt: now,
-        })
-        .returning();
+        });
+      }
 
-      remoteSession = sessionRow ?? null;
-    }
+      // 4. Attach Remote Handoff Session if provided & request is live
+      let remoteSession: RemoteSessionRow | null = null;
+      let portalToken: string | null = null;
+      if (input.remote_session && !envelope.killSwitchHalted && !envelope.hardDenied) {
+        portalToken = generateToken(32);
+        const externalUrlEnc =
+          input.remote_session.mode === 'external_link' && input.remote_session.external_url
+            ? encryptTenantSecret(
+                input.remote_session.external_url,
+                tenant.encryptedDek,
+                this.config.masterKekHex,
+              )
+            : null;
 
-    // 5. Append hash-chained audit entry
-    await appendAuditEntry(this.db, {
-      tenantId,
-      escalationId: escalation.id,
-      eventType: input.kind === 'refusal' ? 'agent_refusal.logged' : 'escalation.created',
-      actorKind: 'policy_gate',
-      actorId: apiKeyId,
-      payload: {
-        kind: input.kind,
-        urgency: input.urgency,
-        status: escalation.status,
-        assignedTier,
-        spendCents: input.spend_estimate_cents,
-        policyReasons: envelope.reasons,
-      },
+        const [sessionRow] = await this.db
+          .insert(remoteSessions)
+          .values({
+            tenantId,
+            escalationId: escalation.id,
+            mode:
+              input.remote_session.mode === 'novnc' ? 'managed_novnc_proxy' : 'external_link',
+            label: input.remote_session.label ?? null,
+            targetHost: input.remote_session.rfb_host ?? null,
+            targetPort: input.remote_session.rfb_port ?? null,
+            externalUrlEnc,
+            portalTokenHash: sha256Hex(portalToken),
+            status: 'pending',
+            expiresAt,
+            createdAt: now,
+          })
+          .returning();
+
+        remoteSession = sessionRow ?? null;
+      }
+
+      // 5. Append hash-chained audit entry
+      await appendAuditEntry(this.db, {
+        tenantId,
+        escalationId: escalation.id,
+        eventType: input.kind === 'refusal' ? 'agent_refusal.logged' : 'escalation.created',
+        actorKind: 'policy_gate',
+        actorId: apiKeyId,
+        payload: {
+          kind: input.kind,
+          urgency: input.urgency,
+          status: escalation.status,
+          assignedTier,
+          spendCents: input.spend_estimate_cents,
+          policyReasons: envelope.reasons,
+        },
+      });
+
+      return {
+        deduplicated: false,
+        escalation,
+        remoteSession,
+        portalToken,
+        reply: projectToOwnerFacade(escalation, tenant.ownerDisplayName),
+      };
     });
-
-    return {
-      deduplicated: false,
-      escalation,
-      remoteSession,
-      portalToken,
-      reply: projectToOwnerFacade(escalation, tenant.ownerDisplayName),
-    };
   }
 
   async getOwnerReply(
@@ -620,8 +687,21 @@ export class EscalationEngine {
     escalation: EscalationRow;
     escalatedDueToPolicyViolation: boolean;
     revokedSessionIds: string[];
+    ignored?: boolean;
   }> {
+    const tenant = await this.requireTenant(tenantId);
     const existing = await this.requireEscalation(tenantId, escalationId);
+
+    // Fail-closed: never let an in-flight HQ call overwrite a Kill Switch halt, cancellation, or already-moved escalation.
+    if (tenant.killSwitchActive || existing.status !== 'hq_acting') {
+      return {
+        escalation: existing,
+        escalatedDueToPolicyViolation: false,
+        revokedSessionIds: [],
+        ignored: true,
+      };
+    }
+
     const envelope = existing.policyEnvelopeJson as PolicyEnvelope;
     const now = this.now();
 
@@ -636,8 +716,25 @@ export class EscalationEngine {
       const [updated] = await this.db
         .update(escalations)
         .set({ assignedTier: nextTier, status: nextStatus, updatedAt: now })
-        .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+        .where(
+          and(
+            eq(escalations.tenantId, tenantId),
+            eq(escalations.id, escalationId),
+            eq(escalations.status, 'hq_acting'),
+          ),
+        )
         .returning();
+
+      if (!updated) {
+        const fresh = await this.requireEscalation(tenantId, escalationId);
+        return { escalation: fresh, escalatedDueToPolicyViolation: false, revokedSessionIds: [], ignored: true };
+      }
+
+      if (nextTier === 'specialist') {
+        await this.reassignSpendReservations(tenantId, escalationId, 'specialist');
+      } else {
+        await this.releaseSpendReservations(tenantId, [escalationId]);
+      }
 
       await appendAuditEntry(this.db, {
         tenantId,
@@ -648,7 +745,7 @@ export class EscalationEngine {
         payload: { nextTier, reason: decision.message },
       });
 
-      return { escalation: updated!, escalatedDueToPolicyViolation: false, revokedSessionIds: [] };
+      return { escalation: updated, escalatedDueToPolicyViolation: false, revokedSessionIds: [] };
     }
 
     const directiveType: DirectiveType =
@@ -656,10 +753,11 @@ export class EscalationEngine {
         ? 'refusal_upheld'
         : (decision.directiveType ?? 'approved');
 
+    const actualSpendCents = Math.max(0, decision.committedSpendCents ?? existing.requestedSpendCents);
     const confinement = checkMonotonicConfinement(envelope, {
       tier: 'hq_agent',
       directiveType,
-      committedSpendCents: decision.committedSpendCents ?? existing.requestedSpendCents,
+      committedSpendCents: actualSpendCents,
     });
 
     if (!confinement.permitted) {
@@ -670,8 +768,21 @@ export class EscalationEngine {
           status: 'awaiting_owner',
           updatedAt: now,
         })
-        .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+        .where(
+          and(
+            eq(escalations.tenantId, tenantId),
+            eq(escalations.id, escalationId),
+            eq(escalations.status, 'hq_acting'),
+          ),
+        )
         .returning();
+
+      if (!escalated) {
+        const fresh = await this.requireEscalation(tenantId, escalationId);
+        return { escalation: fresh, escalatedDueToPolicyViolation: false, revokedSessionIds: [], ignored: true };
+      }
+
+      await this.releaseSpendReservations(tenantId, [escalationId]);
 
       await appendAuditEntry(this.db, {
         tenantId,
@@ -681,13 +792,13 @@ export class EscalationEngine {
         actorId: 'monotonic_confinement',
         payload: {
           attemptedDirective: directiveType,
-          attemptedSpendCents: decision.committedSpendCents ?? 0,
+          attemptedSpendCents: actualSpendCents,
           reason: confinement.reason,
         },
       });
 
       return {
-        escalation: escalated!,
+        escalation: escalated,
         escalatedDueToPolicyViolation: true,
         revokedSessionIds: [],
       };
@@ -709,10 +820,26 @@ export class EscalationEngine {
         resolvedAt: now,
         updatedAt: now,
       })
-      .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          eq(escalations.status, 'hq_acting'),
+        ),
+      )
       .returning();
 
-    await this.commitSpendReservations(tenantId, escalationId);
+    if (!resolved) {
+      const fresh = await this.requireEscalation(tenantId, escalationId);
+      return { escalation: fresh, escalatedDueToPolicyViolation: false, revokedSessionIds: [], ignored: true };
+    }
+
+    if (directiveType === 'terminate_task' || directiveType === 'refusal_upheld') {
+      await this.releaseSpendReservations(tenantId, [escalationId]);
+    } else {
+      await this.commitSpend(tenantId, escalationId, 'hq_agent', actualSpendCents);
+    }
+
     const revokedSessionIds = await this.revokeRemoteSessions(
       tenantId,
       [escalationId],
@@ -728,7 +855,7 @@ export class EscalationEngine {
       payload: { directiveType, status: finalStatus, revokedSessionIds },
     });
 
-    return { escalation: resolved!, escalatedDueToPolicyViolation: false, revokedSessionIds };
+    return { escalation: resolved, escalatedDueToPolicyViolation: false, revokedSessionIds };
   }
 
   async assignSpecialist(
@@ -736,6 +863,24 @@ export class EscalationEngine {
     escalationId: string,
     specialistId: string,
   ): Promise<EscalationRow> {
+    const tenant = await this.requireTenant(tenantId);
+    if (tenant.killSwitchActive) {
+      throw new Error('Kill Switch is active; cannot assign specialist.');
+    }
+    const existing = await this.requireEscalation(tenantId, escalationId);
+    if (!NON_TERMINAL_STATUSES.includes(existing.status as EscalationStatus)) {
+      throw new Error(`Escalation is already terminal (${existing.status}); cannot assign specialist.`);
+    }
+
+    const [spec] = await this.db
+      .select()
+      .from(specialists)
+      .where(and(eq(specialists.tenantId, tenantId), eq(specialists.id, specialistId)))
+      .limit(1);
+    if (!spec || !spec.active) {
+      throw new Error('Specialist is not active in tenant.');
+    }
+
     const now = this.now();
     const [updated] = await this.db
       .update(escalations)
@@ -745,8 +890,20 @@ export class EscalationEngine {
         status: 'awaiting_specialist',
         updatedAt: now,
       })
-      .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          inArray(escalations.status, NON_TERMINAL_STATUSES),
+        ),
+      )
       .returning();
+
+    if (!updated) {
+      throw new Error('Escalation status changed concurrently; cannot assign specialist.');
+    }
+
+    await this.reassignSpendReservations(tenantId, escalationId, 'specialist');
 
     await appendAuditEntry(this.db, {
       tenantId,
@@ -757,7 +914,53 @@ export class EscalationEngine {
       payload: { specialistId },
     });
 
-    return updated!;
+    return updated;
+  }
+
+  async escalateToOwnerFallback(
+    tenantId: string,
+    escalationId: string,
+    reason: string,
+  ): Promise<EscalationRow> {
+    const existing = await this.requireEscalation(tenantId, escalationId);
+    if (!NON_TERMINAL_STATUSES.includes(existing.status as EscalationStatus)) {
+      return existing;
+    }
+
+    const now = this.now();
+    const [updated] = await this.db
+      .update(escalations)
+      .set({
+        assignedTier: 'owner',
+        assignedSpecialistId: null,
+        status: 'awaiting_owner',
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          inArray(escalations.status, NON_TERMINAL_STATUSES),
+        ),
+      )
+      .returning();
+
+    if (!updated) {
+      return this.requireEscalation(tenantId, escalationId);
+    }
+
+    await this.releaseSpendReservations(tenantId, [escalationId]);
+
+    await appendAuditEntry(this.db, {
+      tenantId,
+      escalationId,
+      eventType: 'triage.owner_fallback',
+      actorKind: 'system',
+      actorId: 'triage',
+      payload: { reason },
+    });
+
+    return updated;
   }
 
   async submitSpecialistHandback(
@@ -772,15 +975,27 @@ export class EscalationEngine {
       reportedSpendCents?: number;
     },
   ): Promise<{ escalation: EscalationRow; revokedSessionIds: string[] }> {
+    const tenant = await this.requireTenant(tenantId);
+    if (tenant.killSwitchActive) {
+      throw new Error('Kill Switch is active; specialist handback rejected.');
+    }
+
     const existing = await this.requireEscalation(tenantId, escalationId);
+    if (existing.status !== 'awaiting_specialist') {
+      throw new Error(`Escalation is not awaiting specialist handback (status: ${existing.status}).`);
+    }
+    if (existing.assignedSpecialistId !== specialistId) {
+      throw new Error('Specialist is not assigned to this escalation.');
+    }
+
     const [spec] = await this.db
       .select()
       .from(specialists)
       .where(and(eq(specialists.tenantId, tenantId), eq(specialists.id, specialistId)))
       .limit(1);
 
-    if (!spec) {
-      throw new Error('Specialist not found in tenant.');
+    if (!spec || !spec.active) {
+      throw new Error('Specialist not found or inactive in tenant.');
     }
 
     const now = this.now();
@@ -792,14 +1007,27 @@ export class EscalationEngine {
       'handed_back',
     );
 
-    const decision = evaluateHandback(
+    const actualSpendCents = Math.max(0, handback.reportedSpendCents ?? existing.requestedSpendCents);
+    let decision = evaluateHandback(
       existing.policyEnvelopeJson as PolicyEnvelope,
       spec.trustTier as TrustTier,
       {
         directiveType: handback.directiveType,
-        reportedSpendCents: handback.reportedSpendCents ?? existing.requestedSpendCents,
+        reportedSpendCents: actualSpendCents,
       },
     );
+
+    if (
+      decision.action === 'release_to_worker' &&
+      handback.directiveType !== 'terminate_task' &&
+      handback.directiveType !== 'refusal_upheld' &&
+      actualSpendCents > spec.maxSpendCents
+    ) {
+      decision = {
+        action: 'escalate_to_owner',
+        reason: `Reported spend (${actualSpendCents}c) exceeds specialist limit (${spec.maxSpendCents}c).`,
+      };
+    }
 
     if (decision.action === 'escalate_to_owner') {
       const [held] = await this.db
@@ -807,13 +1035,23 @@ export class EscalationEngine {
         .set({
           status: 'awaiting_owner',
           assignedTier: 'owner',
+          assignedSpecialistId: null,
           directiveType: handback.directiveType,
+          directiveChosenOption: handback.chosenOption ?? null,
           directiveMessage: handback.message,
           directiveData: handback.data ? scrubSecrets(handback.data) : null,
           updatedAt: now,
         })
-        .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+        .where(
+          and(
+            eq(escalations.tenantId, tenantId),
+            eq(escalations.id, escalationId),
+            eq(escalations.status, 'awaiting_specialist'),
+          ),
+        )
         .returning();
+
+      await this.releaseSpendReservations(tenantId, [escalationId]);
 
       await appendAuditEntry(this.db, {
         tenantId,
@@ -824,7 +1062,7 @@ export class EscalationEngine {
         payload: { reason: decision.reason, trustTier: spec.trustTier },
       });
 
-      return { escalation: held!, revokedSessionIds };
+      return { escalation: held ?? (await this.requireEscalation(tenantId, escalationId)), revokedSessionIds };
     }
 
     const finalStatus: EscalationStatus =
@@ -843,10 +1081,24 @@ export class EscalationEngine {
         resolvedAt: now,
         updatedAt: now,
       })
-      .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          eq(escalations.status, 'awaiting_specialist'),
+        ),
+      )
       .returning();
 
-    await this.commitSpendReservations(tenantId, escalationId);
+    if (!resolved) {
+      throw new Error('Escalation status changed concurrently during specialist handback.');
+    }
+
+    if (handback.directiveType === 'terminate_task' || handback.directiveType === 'refusal_upheld') {
+      await this.releaseSpendReservations(tenantId, [escalationId]);
+    } else {
+      await this.commitSpend(tenantId, escalationId, 'specialist', actualSpendCents);
+    }
 
     await appendAuditEntry(this.db, {
       tenantId,
@@ -857,7 +1109,74 @@ export class EscalationEngine {
       payload: { directiveType: handback.directiveType, revokedSessionIds },
     });
 
-    return { escalation: resolved!, revokedSessionIds };
+    return { escalation: resolved, revokedSessionIds };
+  }
+
+  /**
+   * Handles handback from an unassigned/ad-hoc portal link.
+   * Fail-closed: NEVER resolves as Owner; always severs the remote session and holds for Owner review.
+   */
+  async submitAdHocPortalHandback(
+    tenantId: string,
+    escalationId: string,
+    handback: {
+      directiveType: DirectiveType;
+      message: string;
+      chosenOption?: string;
+      data?: Record<string, unknown>;
+    },
+  ): Promise<{ escalation: EscalationRow; revokedSessionIds: string[] }> {
+    const tenant = await this.requireTenant(tenantId);
+    if (tenant.killSwitchActive) {
+      throw new Error('Kill Switch is active; portal handback rejected.');
+    }
+
+    const existing = await this.requireEscalation(tenantId, escalationId);
+    if (!NON_TERMINAL_STATUSES.includes(existing.status as EscalationStatus)) {
+      throw new Error(`Escalation is already terminal (${existing.status}).`);
+    }
+
+    const now = this.now();
+    const revokedSessionIds = await this.revokeRemoteSessions(
+      tenantId,
+      [escalationId],
+      'ad_hoc_portal_handback',
+      'handed_back',
+    );
+
+    const [held] = await this.db
+      .update(escalations)
+      .set({
+        status: 'awaiting_owner',
+        assignedTier: 'owner',
+        assignedSpecialistId: null,
+        directiveType: handback.directiveType,
+        directiveChosenOption: handback.chosenOption ?? null,
+        directiveMessage: handback.message,
+        directiveData: handback.data ? scrubSecrets(handback.data) : null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          inArray(escalations.status, NON_TERMINAL_STATUSES),
+        ),
+      )
+      .returning();
+
+    await this.releaseSpendReservations(tenantId, [escalationId]);
+
+    await appendAuditEntry(this.db, {
+      tenantId,
+      escalationId,
+      eventType: 'handback.held_for_owner',
+      actorKind: 'policy_gate',
+      actorId: 'ad_hoc_portal',
+      payload: { reason: 'Unassigned portal handback always requires Owner confirmation' },
+    });
+
+    return { escalation: held ?? (await this.requireEscalation(tenantId, escalationId)), revokedSessionIds };
   }
 
   async resolveByOwner(
@@ -871,7 +1190,10 @@ export class EscalationEngine {
       data?: Record<string, unknown>;
     },
   ): Promise<{ escalation: EscalationRow; revokedSessionIds: string[] }> {
-    await this.requireEscalation(tenantId, escalationId);
+    const existing = await this.requireEscalation(tenantId, escalationId);
+    if (!NON_TERMINAL_STATUSES.includes(existing.status as EscalationStatus)) {
+      throw new Error(`Escalation is already terminal (${existing.status}).`);
+    }
     const now = this.now();
     const finalStatus: EscalationStatus =
       resolution.directiveType === 'refusal_upheld' ? 'upheld_refusal' : 'resolved_for_agent';
@@ -889,8 +1211,18 @@ export class EscalationEngine {
         resolvedAt: now,
         updatedAt: now,
       })
-      .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          inArray(escalations.status, NON_TERMINAL_STATUSES),
+        ),
+      )
       .returning();
+
+    if (!resolved) {
+      throw new Error('Escalation was already resolved concurrently.');
+    }
 
     if (resolution.directiveType === 'terminate_task' || resolution.directiveType === 'refusal_upheld') {
       await this.releaseSpendReservations(tenantId, [escalationId]);
@@ -913,16 +1245,16 @@ export class EscalationEngine {
       payload: { directiveType: resolution.directiveType, status: finalStatus, revokedSessionIds },
     });
 
-    return { escalation: resolved!, revokedSessionIds };
+    return { escalation: resolved, revokedSessionIds };
   }
 
   async escalateSpecialistSlaBreach(
     tenantId: string,
     escalationId: string,
-  ): Promise<{ escalated: boolean; escalation: EscalationRow | null }> {
+  ): Promise<{ escalated: boolean; escalation: EscalationRow | null; revokedSessionIds: string[] }> {
     const existing = await this.requireEscalation(tenantId, escalationId);
     if (existing.status !== 'awaiting_specialist') {
-      return { escalated: false, escalation: existing };
+      return { escalated: false, escalation: existing, revokedSessionIds: [] };
     }
 
     const now = this.now();
@@ -930,11 +1262,44 @@ export class EscalationEngine {
       .update(escalations)
       .set({
         assignedTier: 'owner',
+        assignedSpecialistId: null,
         status: 'awaiting_owner',
         updatedAt: now,
       })
-      .where(and(eq(escalations.tenantId, tenantId), eq(escalations.id, escalationId)))
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          eq(escalations.status, 'awaiting_specialist'),
+        ),
+      )
       .returning();
+
+    if (!updated) {
+      return { escalated: false, escalation: await this.requireEscalation(tenantId, escalationId), revokedSessionIds: [] };
+    }
+
+    await this.releaseSpendReservations(tenantId, [escalationId]);
+
+    // Rotate portal tokens on live sessions so the timed-out specialist's link is immediately invalidated,
+    // while keeping the session attachable by the Owner from Cockpit.
+    const liveSessions = await this.db
+      .select({ id: remoteSessions.id })
+      .from(remoteSessions)
+      .where(
+        and(
+          eq(remoteSessions.tenantId, tenantId),
+          eq(remoteSessions.escalationId, escalationId),
+          inArray(remoteSessions.status, ['pending', 'active']),
+        ),
+      );
+    for (const s of liveSessions) {
+      await this.db
+        .update(remoteSessions)
+        .set({ portalTokenHash: sha256Hex(generateToken(32)) })
+        .where(eq(remoteSessions.id, s.id));
+    }
+    const revokedSessionIds = liveSessions.map((s) => s.id);
 
     await appendAuditEntry(this.db, {
       tenantId,
@@ -942,10 +1307,10 @@ export class EscalationEngine {
       eventType: 'specialist.sla_breached',
       actorKind: 'system',
       actorId: 'sla_watchdog',
-      payload: { previousSpecialistId: existing.assignedSpecialistId },
+      payload: { previousSpecialistId: existing.assignedSpecialistId, revokedSessionIds },
     });
 
-    return { escalated: true, escalation: updated ?? null };
+    return { escalated: true, escalation: updated, revokedSessionIds };
   }
 
   async rotatePortalToken(
@@ -964,7 +1329,7 @@ export class EscalationEngine {
       )
       .limit(1);
 
-    if (!session) return null;
+    if (!session || session.expiresAt <= this.now()) return null;
     const portalToken = generateToken(32);
     await this.db
       .update(remoteSessions)
@@ -1171,6 +1536,57 @@ export class EscalationEngine {
           eq(spendLedgerEntries.status, 'reserved'),
         ),
       );
+  }
+
+  private async reassignSpendReservations(
+    tenantId: string,
+    escalationId: string,
+    tier: ResolutionTier,
+  ): Promise<void> {
+    await this.db
+      .update(spendLedgerEntries)
+      .set({ tier })
+      .where(
+        and(
+          eq(spendLedgerEntries.tenantId, tenantId),
+          eq(spendLedgerEntries.escalationId, escalationId),
+          eq(spendLedgerEntries.status, 'reserved'),
+        ),
+      );
+  }
+
+  private async commitSpend(
+    tenantId: string,
+    escalationId: string,
+    tier: ResolutionTier,
+    amountCents: number,
+  ): Promise<void> {
+    if (amountCents <= 0) {
+      await this.releaseSpendReservations(tenantId, [escalationId]);
+      return;
+    }
+    const updated = await this.db
+      .update(spendLedgerEntries)
+      .set({ status: 'committed', tier, amountCents })
+      .where(
+        and(
+          eq(spendLedgerEntries.tenantId, tenantId),
+          eq(spendLedgerEntries.escalationId, escalationId),
+          eq(spendLedgerEntries.status, 'reserved'),
+        ),
+      )
+      .returning({ id: spendLedgerEntries.id });
+
+    if (updated.length === 0) {
+      await this.db.insert(spendLedgerEntries).values({
+        tenantId,
+        escalationId,
+        tier,
+        amountCents,
+        status: 'committed',
+        createdAt: this.now(),
+      });
+    }
   }
 
   private async revokeRemoteSessions(

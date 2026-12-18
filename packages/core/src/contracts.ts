@@ -50,12 +50,20 @@ export const LoginContextSchema = z.object({
 });
 export type LoginContext = z.infer<typeof LoginContextSchema>;
 
+const SafeHttpUrlSchema = z
+  .string()
+  .url()
+  .max(2048)
+  .refine((u) => /^https?:\/\//i.test(u), {
+    message: 'URL must use http:// or https:// protocol',
+  });
+
 export const RemoteSessionInputSchema = z
   .object({
     mode: z.enum(['novnc', 'external_link']),
     rfb_host: z.string().min(1).max(255).optional(),
     rfb_port: z.number().int().min(1).max(65535).optional(),
-    external_url: z.string().url().max(2048).optional(),
+    external_url: SafeHttpUrlSchema.optional(),
     label: z.string().max(120).optional(),
   })
   .superRefine((val, ctx) => {
@@ -86,7 +94,7 @@ export const ContactOwnerInputSchema = z.object({
   refusal_reason: z.string().max(1000).optional(),
   login_context: LoginContextSchema.optional(),
   remote_session: RemoteSessionInputSchema.optional(),
-  callback_webhook_url: z.string().url().max(2048).optional(),
+  callback_webhook_url: SafeHttpUrlSchema.optional(),
   wait_seconds: z.number().int().min(0).max(45).default(20),
 });
 export type ContactOwnerInput = z.infer<typeof ContactOwnerInputSchema>;
@@ -151,8 +159,8 @@ export type VaultAccessMode = z.infer<typeof VaultAccessModeSchema>;
 
 export const OffHoursWindowSchema = z.object({
   days: z.array(z.number().int().min(0).max(6)).min(1), // 0 = Sun ... 6 = Sat
-  startHHMM: z.string().regex(/^\d{2}:\d{2}$/),
-  endHHMM: z.string().regex(/^\d{2}:\d{2}$/),
+  startHHMM: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  endHHMM: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
 });
 
 export const OffHoursConfigSchema = z.object({
@@ -223,6 +231,8 @@ export interface PolicyEnvelope {
   startingTier: ResolutionTier | null;
   allowedDirectives: DirectiveType[];
   maxSpendCents: number;
+  hqMaxSpendCents: number;
+  specialistMaxSpendCents: number;
   allowHqScreenAction: boolean;
   allowHqBlindFill: boolean;
   allowUnmanagedRemoteLinkForSpecialist: boolean;

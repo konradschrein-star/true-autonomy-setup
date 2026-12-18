@@ -124,6 +124,7 @@ export default function AuthPage() {
               <Field label="Workspace name">
                 <Input
                   required
+                  minLength={2}
                   value={workspaceName}
                   onChange={(e) => setWorkspaceName(e.target.value)}
                   placeholder="Acme Operations"

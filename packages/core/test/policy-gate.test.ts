@@ -4,6 +4,7 @@ import type {
   RollingSpendSnapshot,
   TenantPolicySettings,
 } from '../src/contracts.js';
+import { generateTotpCode, generateWrappedTenantDek } from '../src/crypto.js';
 import {
   checkMonotonicConfinement,
   evaluateHandback,
@@ -333,5 +334,70 @@ describe('Seam S1: Deterministic PolicyGate', () => {
       reportedSpendCents: 1000,
     });
     expect(cleanHandback.action).toBe('release_to_worker');
+  });
+
+  it('enforces tier-specific HQ spend cap independently of higher VA spend cap', () => {
+    const env = evaluatePolicyGate(
+      baseRequest({ spend_estimate_cents: 0 }),
+      baseSettings({
+        hqSingleSpendCapCents: 0,
+        hqDailySpendCapCents: 0,
+        vaSingleSpendCapCents: 5000,
+        vaDailySpendCapCents: 20000,
+      }),
+      baseSpend(),
+      new Date('2026-12-18T12:00:00Z'),
+    );
+    expect(env.hqMaxSpendCents).toBe(0);
+    expect(env.specialistMaxSpendCents).toBe(5000);
+
+    // HQ trying to commit $50 MUST be rejected even though VA cap is $50
+    const hqOverspend = checkMonotonicConfinement(env, {
+      tier: 'hq_agent',
+      directiveType: 'approved',
+      committedSpendCents: 5000,
+    });
+    expect(hqOverspend.permitted).toBe(false);
+
+    // Specialist committing $50 remains permitted
+    const vaWithinCap = checkMonotonicConfinement(env, {
+      tier: 'specialist',
+      directiveType: 'approved',
+      committedSpendCents: 5000,
+    });
+    expect(vaWithinCap.permitted).toBe(true);
+  });
+
+  it('blocks domain bypasses using :port, trailing dot, or userinfo and parses otpauth:// TOTP URIs', () => {
+    const portBypass = evaluatePolicyGate(
+      baseRequest({
+        kind: 'login_required',
+        login_context: { target_domain: 'accounts.google.com:443', provider: 'google' },
+      }),
+      baseSettings(),
+      baseSpend(),
+      new Date('2026-12-18T12:00:00Z'),
+    );
+    expect(portBypass.allowHqBlindFill).toBe(false);
+    expect(portBypass.startingTier).toBe('specialist');
+
+    const trailingDotExcluded = evaluatePolicyGate(
+      baseRequest({
+        kind: 'login_required',
+        login_context: { target_domain: 'https://user@paypal.com.:443/pay', provider: 'password_totp' },
+      }),
+      baseSettings({ vaultExcludedDomains: ['paypal.com'] }),
+      baseSpend(),
+      new Date('2026-12-18T12:00:00Z'),
+    );
+    expect(trailingDotExcluded.allowHqBlindFill).toBe(false);
+    expect(trailingDotExcluded.startingTier).toBe('owner');
+
+    const totp = generateTotpCode(
+      'otpauth://totp/Example:ops@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&digits=6&period=30',
+      1_700_000_000_000,
+    );
+    expect(totp.code).toMatch(/^\d{6}$/);
+    expect(() => generateWrappedTenantDek('not-a-valid-hex-key')).toThrow(/64 hex/);
   });
 });

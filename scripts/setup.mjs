@@ -26,9 +26,10 @@ DATABASE_URL=postgres://true_autonomy:${pgPassword}@127.0.0.1:5449/true_autonomy
 MASTER_KEK_HEX=${masterKekHex}
 SESSION_SECRET=${sessionSecret}
 
-DEPLOYMENT_MODE=multi_tenant
+DEPLOYMENT_MODE=self_hosted
+ALLOW_LOCAL_VAULT_BRIDGE=true
 NOVNC_ASSETS_DIR=/usr/share/novnc
-NOVNC_ALLOWED_ORIGINS=http://localhost:7941,http://127.0.0.1:7941
+NOVNC_ALLOWED_ORIGINS=http://localhost:7941,http://127.0.0.1:7941,http://localhost:7940,http://127.0.0.1:7940
 ENABLE_JOB_WORKERS=true
 
 NEXT_PUBLIC_API_URL=http://localhost:7940

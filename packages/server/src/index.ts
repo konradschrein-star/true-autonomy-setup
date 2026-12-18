@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import {
   bootstrapDatabase,
@@ -11,11 +14,44 @@ import {
 import { createServerRuntime } from './app.js';
 import { InMemoryScheduler, PgBossScheduler } from './jobs/scheduler.js';
 
+function loadRootEnvIfPresent(): void {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(process.cwd(), '.env'),
+    resolve(here, '../../../.env'),
+    resolve(here, '../../../../.env'),
+  ];
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    const raw = readFileSync(file, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq === -1) continue;
+      const key = trimmed.slice(0, eq).trim();
+      let val = trimmed.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (!(key in process.env)) {
+        process.env[key] = val;
+      }
+    }
+    break;
+  }
+}
+
 function env(name: string, fallback = ''): string {
   return process.env[name]?.trim() || fallback;
 }
 
+const DEV_SESSION_SECRET = 'dev-only-change-me-in-production-32chars';
+
 async function main() {
+  loadRootEnvIfPresent();
+
+  const isProd = env('NODE_ENV') === 'production';
   const port = Number(env('PORT', '7940'));
   const host = env('HOST', '127.0.0.1');
   const databaseUrl = env('DATABASE_URL');
@@ -23,8 +59,41 @@ async function main() {
     throw new Error('DATABASE_URL is required to start @true-autonomy/server.');
   }
 
-  const masterKekHex = env('MASTER_KEK_HEX') || generateMasterKekHex();
-  const sessionSecret = env('SESSION_SECRET', 'dev-only-change-me-in-production-32chars');
+  const rawKek = env('MASTER_KEK_HEX');
+  if (isProd) {
+    if (!/^[0-9a-fA-F]{64}$/.test(rawKek) || /^0{64}$/.test(rawKek)) {
+      throw new Error(
+        'MASTER_KEK_HEX must be set to a non-zero 64-character hex string in production.',
+      );
+    }
+  } else if (rawKek && !/^[0-9a-fA-F]{64}$/.test(rawKek)) {
+    throw new Error('MASTER_KEK_HEX must be a valid 64-character hex string.');
+  }
+  const masterKekHex = rawKek || generateMasterKekHex();
+  if (!rawKek) {
+    console.warn('[true-autonomy] WARNING: MASTER_KEK_HEX not set; using ephemeral dev key.');
+  }
+
+  const rawSessionSecret = env('SESSION_SECRET');
+  if (isProd) {
+    if (
+      !rawSessionSecret ||
+      rawSessionSecret.length < 32 ||
+      rawSessionSecret === DEV_SESSION_SECRET ||
+      rawSessionSecret.startsWith('replace-with-')
+    ) {
+      throw new Error(
+        'SESSION_SECRET must be set to a random string of at least 32 characters in production.',
+      );
+    }
+  }
+  const sessionSecret = rawSessionSecret || DEV_SESSION_SECRET;
+
+  const deploymentMode =
+    env('DEPLOYMENT_MODE', 'multi_tenant') === 'self_hosted' ? 'self_hosted' : 'multi_tenant';
+  const allowLocalVaultBridge =
+    env('ALLOW_LOCAL_VAULT_BRIDGE', deploymentMode === 'self_hosted' ? 'true' : 'false') === 'true';
+
   const publicBaseUrl = env('PUBLIC_BASE_URL', 'http://localhost:7941');
   const publicApiUrl = env('PUBLIC_API_URL', `http://localhost:${port}`);
   const noVncAssetsDir = env('NOVNC_ASSETS_DIR', '/usr/share/novnc');
@@ -48,6 +117,8 @@ async function main() {
     allowedOrigins,
     noVncAssetsDir,
     scheduler,
+    deploymentMode,
+    allowLocalVaultBridge,
   });
 
   await scheduler.start({
@@ -56,24 +127,20 @@ async function main() {
       if (res.revokedSessionIds.length > 0) {
         runtime.noVncProxy.revokeSessions(res.revokedSessionIds, 'ttl_expired');
       }
+      if (res.expired) {
+        runtime.coordinator.notifyStateChanged(escalationId);
+      }
     },
     onSpecialistSlaBreach: async ({ tenantId, escalationId }) => {
       await runtime.coordinator.handleSpecialistSlaBreach(tenantId, escalationId);
     },
     onDeliverWebhook: async (job) => {
-      const result = await runtime.coordinator['deps'].channels.sendSignedWebhook(
-        job.url,
-        job.secret,
-        job.payload,
-      );
-      if (!result.ok) {
-        throw new Error(`Webhook delivery failed: ${result.error ?? result.status}`);
-      }
+      await runtime.coordinator.deliverWebhookJob(job);
     },
   });
 
   // Optional self-hosted convenience bootstrap when DB has zero tenants
-  if (env('DEPLOYMENT_MODE', 'multi_tenant') === 'self_hosted') {
+  if (deploymentMode === 'self_hosted') {
     const existing = await db.select().from(tenants).limit(1);
     const adminEmail = env('BOOTSTRAP_OWNER_EMAIL');
     const adminPassword = env('BOOTSTRAP_OWNER_PASSWORD');
@@ -108,7 +175,7 @@ async function main() {
       port,
     },
     (info) => {
-      console.log(`[true-autonomy] Control plane listening on http://${info.address}:${info.port}`);
+      console.log(`[true-autonomy] Control plane listening on http://${info.address}:${info.port} (mode=${deploymentMode})`);
     },
   );
 

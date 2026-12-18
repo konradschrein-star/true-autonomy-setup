@@ -50,27 +50,54 @@ const EMBED_HTML = `<!doctype html>
     const statusEl = document.getElementById('status');
     const screenEl = document.getElementById('screen');
     const fitBtn = document.getElementById('fitBtn');
+    let activeRfb = null;
 
     function setStatus(text, cls) {
       statusEl.textContent = text;
       statusEl.className = cls || '';
     }
 
-    const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
-    const params = new URLSearchParams(hash);
-    const wsUrl = params.get('ws');
+    fitBtn.addEventListener('click', () => {
+      if (activeRfb) {
+        activeRfb.scaleViewport = !activeRfb.scaleViewport;
+      }
+    });
 
-    // Immediately scrub single-use attach token from address bar & history
-    if (window.location.hash) {
-      window.history.replaceState(null, '', window.location.pathname);
-    }
+    function connectFromHash() {
+      const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
+      const params = new URLSearchParams(hash);
+      const wsUrl = params.get('ws');
 
-    if (!wsUrl || (!wsUrl.startsWith('ws://') && !wsUrl.startsWith('wss://'))) {
-      setStatus('Missing or invalid remote session URL.', 'bad');
-    } else {
+      // Immediately scrub single-use attach token from address bar & history
+      if (window.location.hash) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+
+      let parsedWs = null;
+      try {
+        if (wsUrl) parsedWs = new URL(wsUrl);
+      } catch {}
+
+      if (
+        !parsedWs ||
+        (parsedWs.protocol !== 'ws:' && parsedWs.protocol !== 'wss:') ||
+        parsedWs.host !== window.location.host
+      ) {
+        setStatus('Missing or invalid remote session URL.', 'bad');
+        return;
+      }
+
+      if (activeRfb) {
+        try { activeRfb.disconnect(); } catch {}
+        activeRfb = null;
+      }
+      screenEl.innerHTML = '';
+      setStatus('Connecting to isolated screen...', '');
+
       import('./core/rfb.js')
         .then(({ default: RFB }) => {
-          const rfb = new RFB(screenEl, wsUrl);
+          const rfb = new RFB(screenEl, parsedWs.toString());
+          activeRfb = rfb;
           rfb.scaleViewport = true;
           rfb.resizeSession = false;
           rfb.clipViewport = false;
@@ -88,15 +115,14 @@ const EMBED_HTML = `<!doctype html>
               'bad',
             );
           });
-
-          fitBtn.addEventListener('click', () => {
-            rfb.scaleViewport = !rfb.scaleViewport;
-          });
         })
         .catch((err) => {
           setStatus('noVNC client unavailable on host: ' + (err && err.message ? err.message : String(err)), 'bad');
         });
     }
+
+    connectFromHash();
+    window.addEventListener('hashchange', connectFromHash);
   </script>
 </body>
 </html>`;

@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS tenant_policy_settings (
   va_daily_spend_cap_cents INTEGER NOT NULL DEFAULT 20000,
   allow_unmanaged_links_for_va BOOLEAN NOT NULL DEFAULT FALSE,
   default_ttl_seconds INTEGER NOT NULL DEFAULT 3600,
-  allowed_rfb_hosts JSONB NOT NULL DEFAULT '["127.0.0.1","::1","100.64.0.0/10"]'::jsonb,
+  allowed_rfb_hosts JSONB NOT NULL DEFAULT '[]'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -296,7 +296,7 @@ BEGIN
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);
     EXECUTE format('DROP POLICY IF EXISTS tenant_isolation_policy ON %I', tbl);
     EXECUTE format(
-      'CREATE POLICY tenant_isolation_policy ON %I USING (current_setting(''app.current_tenant_id'', true) IS NULL OR tenant_id = current_setting(''app.current_tenant_id'', true)::uuid)',
+      'CREATE POLICY tenant_isolation_policy ON %I USING (NULLIF(current_setting(''app.current_tenant_id'', true), '''') IS NULL OR tenant_id = NULLIF(current_setting(''app.current_tenant_id'', true), '''')::uuid)',
       tbl
     );
   END LOOP;

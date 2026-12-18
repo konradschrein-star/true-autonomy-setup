@@ -31,7 +31,9 @@ interface SetupData {
 
 export default function SetupPage() {
   const [data, setData] = useState<SetupData | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ text: string; tone: 'good' | 'bad' } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [apiBase, setApiBase] = useState('http://localhost:7940');
 
   // HQ Supervisor state
   const [hqAdapterKind, setHqAdapterKind] = useState<'model_api' | 'external_runner'>('model_api');
@@ -59,14 +61,25 @@ export default function SetupPage() {
   const [keyLabel, setKeyLabel] = useState('');
   const [newApiKey, setNewApiKey] = useState<string | null>(null);
 
+  useEffect(() => {
+    setApiBase(resolveApiBase());
+  }, []);
+
   const load = useCallback(async () => {
-    const res = await apiRequest<SetupData>('/v1/cockpit/settings');
-    setData(res);
-    if (res.hqConfig) {
-      setHqAdapterKind(res.hqConfig.adapterKind);
-      setHqProvider(res.hqConfig.provider);
-      setHqEndpoint(res.hqConfig.endpointUrl || 'http://127.0.0.1:11434/v1');
-      setHqModel(res.hqConfig.modelName || '');
+    try {
+      const res = await apiRequest<SetupData>('/v1/cockpit/settings');
+      setData(res);
+      if (res.hqConfig) {
+        setHqAdapterKind(res.hqConfig.adapterKind);
+        setHqProvider(res.hqConfig.provider);
+        setHqEndpoint(res.hqConfig.endpointUrl || 'http://127.0.0.1:11434/v1');
+        setHqModel(res.hqConfig.modelName || '');
+      }
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Unable to load workspace setup',
+        tone: 'bad',
+      });
     }
   }, []);
 
@@ -76,116 +89,219 @@ export default function SetupPage() {
 
   async function saveHq(e: FormEvent) {
     e.preventDefault();
-    await apiRequest('/v1/cockpit/hq-config', {
-      method: 'PUT',
-      body: JSON.stringify({
-        adapterKind: hqAdapterKind,
-        provider: hqProvider,
-        endpointUrl: hqEndpoint,
-        modelName: hqModel,
-        ...(hqApiKey.trim() ? { apiKey: hqApiKey.trim() } : {}),
-      }),
-    });
-    setHqApiKey('');
-    setMsg('Saved HQ Supervisor configuration.');
-    await load();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest('/v1/cockpit/hq-config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          adapterKind: hqAdapterKind,
+          provider: hqProvider,
+          endpointUrl: hqEndpoint,
+          modelName: hqModel,
+          ...(hqApiKey.trim() ? { apiKey: hqApiKey.trim() } : {}),
+        }),
+      });
+      setHqApiKey('');
+      setMsg({ text: 'Saved HQ Supervisor configuration.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to save HQ Supervisor',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function addSpecialist(e: FormEvent) {
     e.preventDefault();
-    await apiRequest('/v1/cockpit/specialists', {
-      method: 'POST',
-      body: JSON.stringify({
-        displayName: specName,
-        email: specEmail,
-        telegramChatId: specTg.trim() || undefined,
-        trustTier: specTier,
-        skills: specSkills
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-      }),
-    });
-    setSpecName('');
-    setSpecEmail('');
-    setSpecTg('');
-    setMsg('Added specialist to roster.');
-    await load();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest('/v1/cockpit/specialists', {
+        method: 'POST',
+        body: JSON.stringify({
+          displayName: specName,
+          email: specEmail,
+          telegramChatId: specTg.trim() || undefined,
+          trustTier: specTier,
+          skills: specSkills
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      });
+      setSpecName('');
+      setSpecEmail('');
+      setSpecTg('');
+      setMsg({ text: 'Added specialist to roster.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to add specialist',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function addTelegram(e: FormEvent) {
     e.preventDefault();
-    await apiRequest('/v1/cockpit/channels', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind: 'telegram',
-        label: 'Owner Telegram',
-        routingRole: 'owner_normal',
-        config: { botToken: tgBotToken.trim(), chatId: tgChatId.trim() },
-      }),
-    });
-    setTgBotToken('');
-    setTgChatId('');
-    setMsg('Connected Telegram channel.');
-    await load();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest('/v1/cockpit/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'telegram',
+          label: 'Owner Telegram',
+          routingRole: 'owner_normal',
+          config: { botToken: tgBotToken.trim(), chatId: tgChatId.trim() },
+        }),
+      });
+      setTgBotToken('');
+      setTgChatId('');
+      setMsg({ text: 'Connected Telegram channel. Click Register webhook (/kill) to activate callbacks.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to save Telegram channel',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function addBark(e: FormEvent) {
     e.preventDefault();
-    await apiRequest('/v1/cockpit/channels', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind: 'bark',
-        label: 'Owner Bark Critical',
-        routingRole: 'owner_critical',
-        config: { endpointUrl: barkUrl.trim(), deviceKey: barkDeviceKey.trim(), defaultVolume: 9 },
-      }),
-    });
-    setBarkDeviceKey('');
-    setMsg('Connected Bark emergency push channel.');
-    await load();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest('/v1/cockpit/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'bark',
+          label: 'Owner Bark Critical',
+          routingRole: 'owner_critical',
+          config: { endpointUrl: barkUrl.trim(), deviceKey: barkDeviceKey.trim(), defaultVolume: 9 },
+        }),
+      });
+      setBarkDeviceKey('');
+      setMsg({ text: 'Connected Bark emergency push channel.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to save Bark channel',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function testBark() {
+    setBusy(true);
+    setMsg(null);
     try {
       await apiRequest('/v1/cockpit/channels/test-bark', { method: 'POST' });
-      setMsg('Sent Bark critical ring test.');
+      setMsg({ text: 'Sent Bark critical ring test.', tone: 'good' });
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Bark test failed');
+      setMsg({
+        text: err instanceof Error ? err.message : 'Bark test failed',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
     }
   }
 
   async function registerTelegramWebhook() {
+    setBusy(true);
+    setMsg(null);
     try {
       const res = await apiRequest<{ webhookUrl: string }>(
         '/v1/cockpit/channels/telegram-set-webhook',
         { method: 'POST' },
       );
-      setMsg(`Registered Telegram webhook at ${res.webhookUrl}`);
+      setMsg({
+        text: `Registered authenticated Telegram webhook at ${res.webhookUrl}`,
+        tone: 'good',
+      });
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Telegram webhook registration failed');
+      setMsg({
+        text: err instanceof Error ? err.message : 'Telegram webhook registration failed',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
     }
   }
 
   async function createApiKey(e: FormEvent) {
     e.preventDefault();
-    const res = await apiRequest<{ plaintextKey: string }>('/v1/cockpit/api-keys', {
-      method: 'POST',
-      body: JSON.stringify({ label: keyLabel }),
-    });
-    setNewApiKey(res.plaintextKey);
-    setKeyLabel('');
-    await load();
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await apiRequest<{ plaintextKey: string }>('/v1/cockpit/api-keys', {
+        method: 'POST',
+        body: JSON.stringify({ label: keyLabel }),
+      });
+      setNewApiKey(res.plaintextKey);
+      setKeyLabel('');
+      setMsg({ text: 'Minted new external agent API key.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to mint API key',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteItem(path: string, successText: string) {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest(path, { method: 'DELETE' });
+      setMsg({ text: successText, tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Delete failed',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyText(text: string, label: string) {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        setMsg({ text: 'Clipboard API unavailable; please copy manually.', tone: 'bad' });
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      setMsg({ text: `Copied ${label}.`, tone: 'good' });
+    } catch {
+      setMsg({ text: 'Clipboard write blocked; please copy manually.', tone: 'bad' });
+    }
   }
 
   const mcpSnippet = JSON.stringify(
     {
       mcpServers: {
         owner: {
-          command: 'npx',
-          args: ['-y', 'true-autonomy-mcp'],
+          command: 'node',
+          args: ['/path/to/true-autonomy/packages/mcp-client/dist/index.js'],
           env: {
-            TRUE_AUTONOMY_URL: resolveApiBase(),
+            TRUE_AUTONOMY_URL: apiBase,
             TRUE_AUTONOMY_API_KEY: newApiKey ?? 'ta_live_paste_your_key_here',
             TRUE_AUTONOMY_OWNER_NAME: data?.tenant.ownerDisplayName ?? 'Owner',
           },
@@ -205,7 +321,7 @@ export default function SetupPage() {
             Plug in local models or self-hosted HQ agents, configure Telegram and Bark, and connect external agents
           </p>
         </div>
-        {msg ? <Badge tone="good">{msg}</Badge> : null}
+        {msg ? <Badge tone={msg.tone}>{msg.text}</Badge> : null}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -260,7 +376,7 @@ export default function SetupPage() {
                 placeholder={data?.hqConfig?.hasCredentials ? 'Configured' : 'Optional secret'}
               />
             </Field>
-            <Button type="submit" variant="primary" size="sm" className="self-start">
+            <Button type="submit" variant="primary" size="sm" className="self-start" disabled={busy}>
               Save HQ Supervisor
             </Button>
           </form>
@@ -286,11 +402,17 @@ export default function SetupPage() {
               value={tgChatId}
               onChange={(e) => setTgChatId(e.target.value)}
             />
-            <Button type="submit" size="sm">
+            <Button type="submit" size="sm" disabled={busy}>
               <Send className="h-3.5 w-3.5" />
               Save Telegram bot
             </Button>
-            <Button type="button" size="sm" variant="secondary" onClick={registerTelegramWebhook}>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={registerTelegramWebhook}
+            >
               Register webhook (/kill)
             </Button>
           </form>
@@ -309,10 +431,10 @@ export default function SetupPage() {
               value={barkDeviceKey}
               onChange={(e) => setBarkDeviceKey(e.target.value)}
             />
-            <Button type="submit" size="sm" variant="primary">
+            <Button type="submit" size="sm" variant="primary" disabled={busy}>
               Save Bark critical ring
             </Button>
-            <Button type="button" size="sm" variant="secondary" onClick={testBark}>
+            <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={testBark}>
               Send test critical ring
             </Button>
           </form>
@@ -324,10 +446,10 @@ export default function SetupPage() {
                 <button
                   type="button"
                   aria-label={`Delete ${ch.label}`}
-                  onClick={async () => {
-                    await apiRequest(`/v1/cockpit/channels/${ch.id}`, { method: 'DELETE' });
-                    await load();
-                  }}
+                  disabled={busy}
+                  onClick={() =>
+                    void deleteItem(`/v1/cockpit/channels/${ch.id}`, `Removed channel ${ch.label}.`)
+                  }
                   className="ml-1 hover:text-[var(--bad)] cursor-pointer"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -377,7 +499,7 @@ export default function SetupPage() {
               onChange={(e) => setSpecSkills(e.target.value)}
               className="col-span-2"
             />
-            <Button type="submit" size="sm" className="col-span-2">
+            <Button type="submit" size="sm" className="col-span-2" disabled={busy}>
               <Plus className="h-3.5 w-3.5" />
               Add specialist
             </Button>
@@ -399,10 +521,13 @@ export default function SetupPage() {
                     size="sm"
                     variant="ghost"
                     aria-label={`Remove ${s.displayName}`}
-                    onClick={async () => {
-                      await apiRequest(`/v1/cockpit/specialists/${s.id}`, { method: 'DELETE' });
-                      await load();
-                    }}
+                    disabled={busy}
+                    onClick={() =>
+                      void deleteItem(
+                        `/v1/cockpit/specialists/${s.id}`,
+                        `Removed specialist ${s.displayName}.`,
+                      )
+                    }
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
@@ -425,7 +550,7 @@ export default function SetupPage() {
               value={keyLabel}
               onChange={(e) => setKeyLabel(e.target.value)}
             />
-            <Button type="submit" variant="primary" size="sm">
+            <Button type="submit" variant="primary" size="sm" disabled={busy}>
               Mint key
             </Button>
           </form>
@@ -446,10 +571,10 @@ export default function SetupPage() {
                 <button
                   type="button"
                   aria-label={`Revoke ${k.label}`}
-                  onClick={async () => {
-                    await apiRequest(`/v1/cockpit/api-keys/${k.id}`, { method: 'DELETE' });
-                    await load();
-                  }}
+                  disabled={busy}
+                  onClick={() =>
+                    void deleteItem(`/v1/cockpit/api-keys/${k.id}`, `Revoked API key ${k.label}.`)
+                  }
                   className="ml-1 text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -464,7 +589,7 @@ export default function SetupPage() {
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => navigator.clipboard?.writeText(data?.agentsMdSnippet ?? '')}
+                onClick={() => void copyText(data?.agentsMdSnippet ?? '', 'AGENTS.md snippet')}
               >
                 <Copy className="h-3.5 w-3.5" />
                 Copy
@@ -477,11 +602,11 @@ export default function SetupPage() {
 
           <div>
             <div className="flex items-center justify-between mb-1">
-              <span className="text-xs font-medium">MCP client config</span>
+              <span className="text-xs font-medium">MCP client config (build packages/mcp-client first)</span>
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => navigator.clipboard?.writeText(mcpSnippet)}
+                onClick={() => void copyText(mcpSnippet, 'MCP client config')}
               >
                 <Copy className="h-3.5 w-3.5" />
                 Copy

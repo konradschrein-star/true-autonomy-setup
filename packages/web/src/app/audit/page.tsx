@@ -19,6 +19,8 @@ interface AuditEntry {
 
 export default function AuditPage() {
   const [entries, setEntries] = useState<AuditEntry[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [chainStatus, setChainStatus] = useState<{
     valid: boolean;
     checkedEntries: number;
@@ -26,8 +28,13 @@ export default function AuditPage() {
   } | null>(null);
 
   const load = useCallback(async () => {
-    const res = await apiRequest<{ entries: AuditEntry[] }>('/v1/cockpit/audit');
-    setEntries(res.entries);
+    try {
+      const res = await apiRequest<{ entries: AuditEntry[] }>('/v1/cockpit/audit');
+      setEntries(res.entries);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load audit entries');
+    }
   }, []);
 
   useEffect(() => {
@@ -35,11 +42,19 @@ export default function AuditPage() {
   }, [load]);
 
   async function verifyChain() {
-    const res = await apiRequest<{ valid: boolean; checkedEntries: number; reason?: string }>(
-      '/v1/cockpit/audit/verify',
-      { method: 'POST' },
-    );
-    setChainStatus(res);
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ valid: boolean; checkedEntries: number; reason?: string }>(
+        '/v1/cockpit/audit/verify',
+        { method: 'POST' },
+      );
+      setChainStatus(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to verify audit chain');
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -52,6 +67,7 @@ export default function AuditPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          {error ? <Badge tone="bad">{error}</Badge> : null}
           {chainStatus ? (
             <Badge tone={chainStatus.valid ? 'good' : 'bad'}>
               {chainStatus.valid ? (
@@ -67,7 +83,7 @@ export default function AuditPage() {
               )}
             </Badge>
           ) : null}
-          <Button variant="primary" size="sm" onClick={verifyChain}>
+          <Button variant="primary" size="sm" onClick={verifyChain} disabled={busy}>
             <ShieldCheck className="h-3.5 w-3.5" />
             Verify hash chain
           </Button>

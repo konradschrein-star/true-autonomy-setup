@@ -19,7 +19,7 @@ if (!apiKey) {
   process.exit(1);
 }
 
-async function callApi(path: string, init: RequestInit): Promise<string> {
+async function callApi(path: string, init: RequestInit): Promise<{ ok: boolean; text: string }> {
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       ...init,
@@ -32,14 +32,17 @@ async function callApi(path: string, init: RequestInit): Promise<string> {
     });
     const text = await res.text();
     if (!res.ok) {
-      return JSON.stringify({ error: `HTTP ${res.status}`, body: text });
+      return { ok: false, text: JSON.stringify({ error: `HTTP ${res.status}`, body: text }) };
     }
-    return text;
+    return { ok: true, text };
   } catch (err) {
-    return JSON.stringify({
-      error: 'connection_failed',
-      detail: err instanceof Error ? err.message : String(err),
-    });
+    return {
+      ok: false,
+      text: JSON.stringify({
+        error: 'connection_failed',
+        detail: err instanceof Error ? err.message : String(err),
+      }),
+    };
   }
 }
 
@@ -57,6 +60,7 @@ server.tool(
     urgency: z.enum(['normal', 'high', 'critical']).default('normal'),
     summary: z.string().min(5).max(500),
     details: z.string().max(4000).optional(),
+    options: z.array(z.string().min(1).max(200)).max(8).optional(),
     spend_estimate_cents: z.number().int().min(0).default(0),
     irreversible: z.boolean().default(false),
     refusal_reason: z.string().max(1000).optional(),
@@ -76,14 +80,15 @@ server.tool(
         label: z.string().optional(),
       })
       .optional(),
+    callback_webhook_url: z.string().url().optional(),
     wait_seconds: z.number().int().min(0).max(45).default(20),
   },
   async (args) => {
-    const text = await callApi('/v1/owner/requests', {
+    const res = await callApi('/v1/owner/requests', {
       method: 'POST',
       body: JSON.stringify(args),
     });
-    return { content: [{ type: 'text', text }] };
+    return { isError: !res.ok, content: [{ type: 'text', text: res.text }] };
   },
 );
 
@@ -95,11 +100,11 @@ server.tool(
     wait_seconds: z.number().int().min(0).max(45).default(0),
   },
   async ({ request_id, wait_seconds }) => {
-    const text = await callApi(
+    const res = await callApi(
       `/v1/owner/requests/${encodeURIComponent(request_id)}?wait=${wait_seconds}`,
       { method: 'GET' },
     );
-    return { content: [{ type: 'text', text }] };
+    return { isError: !res.ok, content: [{ type: 'text', text: res.text }] };
   },
 );
 
@@ -110,10 +115,10 @@ server.tool(
     request_id: z.string().uuid(),
   },
   async ({ request_id }) => {
-    const text = await callApi(`/v1/owner/requests/${encodeURIComponent(request_id)}/cancel`, {
+    const res = await callApi(`/v1/owner/requests/${encodeURIComponent(request_id)}/cancel`, {
       method: 'POST',
     });
-    return { content: [{ type: 'text', text }] };
+    return { isError: !res.ok, content: [{ type: 'text', text: res.text }] };
   },
 );
 

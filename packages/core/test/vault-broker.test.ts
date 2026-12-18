@@ -1,6 +1,7 @@
 import { PGlite } from '@electric-sql/pglite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { auditLog } from '../src/db/schema.js';
+import { auditLog, vaultConfigs } from '../src/db/schema.js';
+import { eq } from 'drizzle-orm';
 import { bootstrapDatabase, createPgliteDb, type TrueAutonomyDb } from '../src/db/client.js';
 import { EscalationEngine } from '../src/escalation/escalation-engine.js';
 import { generateMasterKekHex } from '../src/crypto.js';
@@ -188,5 +189,92 @@ describe('Seam S3: VaultBroker (Hard Card Block + Server-Side Blind-Fill + Email
         senderDomain: 'google.com',
       }),
     ).rejects.toThrow(/kill switch/i);
+  });
+
+  it('enforces allowHqAutologin=false, specialist allowlist mode, and bidirectional subdomain matching', async () => {
+    const tenant = await engine.createTenant({ slug: 'strict-vault', name: 'Strict Vault' });
+    await db
+      .update(vaultConfigs)
+      .set({
+        accessMode: 'allowlist',
+        allowedDomains: ['google.com', 'linear.app'],
+        humanOnlyDomains: ['accounts.google.com'],
+      })
+      .where(eq(vaultConfigs.tenantId, tenant.id));
+
+    const fakeVault = new FakeVaultAdapter([
+      {
+        id: 'login-linear-nohq',
+        label: 'Linear Manual Only',
+        itemType: 'login',
+        domain: 'linear.app',
+        folder: 'work',
+        humanOnly: false,
+        allowHqAutologin: false,
+        secret: { username: 'u', password: 'p' },
+      },
+      {
+        id: 'login-google-apex',
+        label: 'Google Apex',
+        itemType: 'login',
+        domain: 'google.com',
+        folder: 'work',
+        humanOnly: false,
+        secret: { username: 'g', password: 'gp' },
+      },
+      {
+        id: 'login-unlisted',
+        label: 'Unlisted SaaS',
+        itemType: 'login',
+        domain: 'unlisted.example.com',
+        folder: 'other',
+        humanOnly: false,
+        secret: { username: 'x', password: 'xp' },
+      },
+    ]);
+
+    const now = new Date('2026-12-18T12:00:00Z');
+    const inbox = new FakeInboxAdapter({
+      code: '918273',
+      senderDomain: 'google.com',
+      receivedAt: new Date('2026-12-18T11:59:00Z'),
+    });
+    const broker = new VaultBroker(db, fakeVault, inbox, sink, () => now);
+
+    // HQ blocked on allowHqAutologin=false
+    const hqLinear = await broker.listPermittedItems(tenant.id, 'hq_agent', 'linear.app');
+    expect(hqLinear).toEqual([]);
+
+    // Specialist respects allowlist (sees google.com when target is accounts.google.com, blocked on unlisted.example.com)
+    const specGoogle = await broker.listPermittedItems(tenant.id, 'specialist', 'accounts.google.com');
+    expect(specGoogle.map((i) => i.id)).toEqual(['login-google-apex']);
+    const specUnlisted = await broker.listPermittedItems(tenant.id, 'specialist', 'unlisted.example.com');
+    expect(specUnlisted).toEqual([]);
+
+    // Cross-domain blind-fill attempt fails closed when requiredDomain mismatches
+    await expect(
+      broker.executeBlindFill({
+        tenantId: tenant.id,
+        escalationId: '00000000-0000-0000-0000-000000000004',
+        sessionId: 'sess-1',
+        actorKind: 'specialist',
+        actorId: 'va-1',
+        itemId: 'login-linear-nohq',
+        field: 'password',
+        requiredDomain: 'accounts.google.com',
+      }),
+    ).rejects.toThrow(/does not match escalation target domain/i);
+
+    // Email OTP from google.com matches target accounts.google.com for specialist
+    const otp = await broker.executeEmailOtpBlindFill({
+      tenantId: tenant.id,
+      escalationId: '00000000-0000-0000-0000-000000000004',
+      sessionId: 'sess-1',
+      actorKind: 'specialist',
+      actorId: 'va-1',
+      senderDomain: 'accounts.google.com',
+      requiredDomain: 'accounts.google.com',
+    });
+    expect(otp.ok).toBe(true);
   });
 });

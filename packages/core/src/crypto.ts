@@ -17,11 +17,11 @@ export function generateMasterKekHex(): string {
 }
 
 function parseHexKey(hexKey: string): Buffer {
-  const buf = Buffer.from(hexKey.trim(), 'hex');
-  if (buf.length !== 32) {
-    throw new Error('Encryption key must be 32 bytes (64 hex characters).');
+  const clean = hexKey.trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(clean)) {
+    throw new Error('Encryption key must be exactly 64 hex characters (32 bytes).');
   }
-  return buf;
+  return Buffer.from(clean, 'hex');
 }
 
 export function encryptWithKey(plaintext: string, keyBuf: Buffer): string {
@@ -165,18 +165,37 @@ function decodeBase32(input: string): Buffer {
 }
 
 export function generateTotpCode(
-  base32Secret: string,
+  rawSeedOrUri: string,
   nowMs = Date.now(),
-  periodSeconds = 30,
-  digits = 6,
+  defaultPeriodSeconds = 30,
+  defaultDigits = 6,
 ): { code: string; secondsRemaining: number; validUntil: string } {
+  let base32Secret = rawSeedOrUri.trim();
+  let periodSeconds = defaultPeriodSeconds;
+  let digits = defaultDigits;
+  let algorithm: 'sha1' | 'sha256' | 'sha512' = 'sha1';
+
+  if (base32Secret.toLowerCase().startsWith('otpauth://')) {
+    const parsed = new URL(base32Secret);
+    base32Secret = parsed.searchParams.get('secret')?.trim() ?? '';
+    const p = Number(parsed.searchParams.get('period'));
+    if (Number.isInteger(p) && p >= 10 && p <= 120) periodSeconds = p;
+    const d = Number(parsed.searchParams.get('digits'));
+    if (d === 6 || d === 8) digits = d;
+    const alg = (parsed.searchParams.get('algorithm') ?? 'sha1').toLowerCase();
+    if (alg === 'sha256' || alg === 'sha512' || alg === 'sha1') algorithm = alg;
+  }
+
   const key = decodeBase32(base32Secret);
+  if (key.length === 0) {
+    throw new Error('TOTP secret must not be empty.');
+  }
   const epochSeconds = Math.floor(nowMs / 1000);
   const counter = Math.floor(epochSeconds / periodSeconds);
   const counterBuf = Buffer.alloc(8);
   counterBuf.writeBigUInt64BE(BigInt(counter));
 
-  const digest = createHmac('sha1', key).update(counterBuf).digest();
+  const digest = createHmac(algorithm, key).update(counterBuf).digest();
   const offset = digest[digest.length - 1]! & 0x0f;
   const binary =
     ((digest[offset]! & 0x7f) << 24) |
@@ -200,7 +219,7 @@ export function generateTotpCode(
 // =============================================================================
 
 const SENSITIVE_KEY_RE =
-  /(password|passwd|totp_?seed|totp_?secret|attach_?token|private_?key|api_?key|secret|authorization|credential|card_?number|cvv|cvc)/i;
+  /(password|passwd|totp_?seed|totp_?secret|attach_?token|portal_?token|hq_?run_?token|bot_?token|session_?token|access_?token|device_?key|private_?key|api_?key|secret|authorization|credential|card_?number|cvv|cvc)/i;
 
 export function scrubSecrets<T>(value: T): T {
   if (value === null || value === undefined || typeof value !== 'object') {

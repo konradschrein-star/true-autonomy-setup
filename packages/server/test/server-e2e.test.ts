@@ -3,8 +3,12 @@ import {
   bootstrapDatabase,
   createPgliteDb,
   generateMasterKekHex,
+  hashPassword,
+  tenantMemberships,
+  users,
   type HqDecisionInput,
 } from '@true-autonomy/core';
+import { signCockpitSession } from '../src/auth/session-auth.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ChannelDispatcher, EscalationNotificationPayload } from '../src/adapters/channels.js';
 import type { HqAgentAdapter } from '../src/adapters/hq-supervisor.js';
@@ -164,7 +168,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     const { sessionToken, tenant, apiKey } = await signupAndCreateApiKey('Alex');
 
     // Configure Telegram & Bark channels
-    await runtime.app.request('/v1/cockpit/channels', {
+    const tgSetupRes = await runtime.app.request('/v1/cockpit/channels', {
       method: 'POST',
       headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -173,6 +177,9 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
         config: { botToken: 'fake-bot', chatId: '123456' },
       }),
     });
+    expect(tgSetupRes.status).toBe(201);
+    const { webhookSecret } = (await tgSetupRes.json()) as { webhookSecret: string };
+    expect(webhookSecret).toBeTruthy();
     await runtime.app.request('/v1/cockpit/channels', {
       method: 'POST',
       headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
@@ -205,10 +212,23 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     expect(barkCalls.length).toBe(1);
     expect(barkCalls[0]?.urgency).toBe('critical');
 
-    // Owner triggers `/kill` straight from Telegram!
-    const killRes = await runtime.app.request(`/v1/webhooks/telegram/${tenant.slug}`, {
+    // Spoofed Telegram `/kill` without X-Telegram-Bot-Api-Secret-Token MUST fail closed (401)!
+    const spoofedKillRes = await runtime.app.request(`/v1/webhooks/telegram/${tenant.slug}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: { chat: { id: 123456 }, text: '/kill Spoofed emergency stop' },
+      }),
+    });
+    expect(spoofedKillRes.status).toBe(401);
+
+    // Authenticated Owner triggers `/kill` straight from Telegram!
+    const killRes = await runtime.app.request(`/v1/webhooks/telegram/${tenant.slug}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+      },
       body: JSON.stringify({
         message: { chat: { id: 123456 }, text: '/kill Stop everything now' },
       }),
@@ -381,5 +401,165 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
       headers: { Authorization: `Bearer ${sessionToken}` },
     });
     expect(delCh.status).toBe(200);
+  });
+
+  it('enforces portal confinement (ad-hoc hold, external_pro no vault, domainless no vault), MCP negotiation, self_hosted signup lock, and owner-only RBAC', async () => {
+    const { sessionToken, tenant, apiKey } = await signupAndCreateApiKey('Alex');
+
+    // Add a vault login item
+    await runtime.app.request('/v1/cockpit/vault-items', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: 'Google Vault Secret',
+        domain: 'accounts.google.com',
+        username: 'ops@example.com',
+        password: 'TopSecretPassword!99',
+      }),
+    });
+
+    // 1. Domainless escalation portal must return ZERO vault items (no full-vault leak)
+    const auth = (await runtime.engine.authenticateApiKey(apiKey))!;
+    const domainless = await runtime.engine.submitOwnerRequest(auth.tenant.id, auth.apiKeyId, {
+      idempotency_key: 'domainless-portal-01',
+      kind: 'human_task',
+      urgency: 'normal',
+      summary: 'Solve CAPTCHA with no target domain',
+      spend_estimate_cents: 0,
+      irreversible: false,
+      remote_session: { mode: 'novnc', rfb_host: '127.0.0.1', rfb_port: 16020 },
+      wait_seconds: 0,
+    });
+    const domainlessPortal = (await (
+      await runtime.app.request(`/v1/portal/${domainless.portalToken}`)
+    ).json()) as { permittedVaultItems: unknown[] };
+    expect(domainlessPortal.permittedVaultItems).toEqual([]);
+
+    // 2. Unassigned portal /handback MUST hold for Owner, never resolve as Owner!
+    const adhocHandback = await runtime.app.request(`/v1/portal/${domainless.portalToken}/handback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        directiveType: 'approved',
+        message: 'Trying to approve without being Owner',
+      }),
+    });
+    expect(adhocHandback.status).toBe(200);
+    const adhocBody = (await adhocHandback.json()) as { status: string };
+    expect(adhocBody.status).toBe('awaiting_owner');
+
+    // 3. external_pro specialist gets ZERO vault items and 403 on /blind-fill
+    const extPro = await runtime.engine.createSpecialist(tenant.id, {
+      displayName: 'External CPA',
+      email: 'cpa@external.example',
+      trustTier: 'external_pro',
+      skills: ['tax'],
+    });
+    const googleEsc = await runtime.engine.submitOwnerRequest(auth.tenant.id, auth.apiKeyId, {
+      idempotency_key: 'extpro-portal-01',
+      kind: 'login_required',
+      urgency: 'normal',
+      summary: 'Google screen handoff for external pro',
+      spend_estimate_cents: 0,
+      irreversible: false,
+      login_context: { target_domain: 'accounts.google.com', provider: 'google' },
+      remote_session: { mode: 'novnc', rfb_host: '127.0.0.1', rfb_port: 16021 },
+      wait_seconds: 0,
+    });
+    await runtime.engine.assignSpecialist(tenant.id, googleEsc.escalation.id, extPro.id);
+    const extPortal = (await (
+      await runtime.app.request(`/v1/portal/${googleEsc.portalToken}`)
+    ).json()) as { permittedVaultItems: unknown[]; canUseVaultBlindFill: boolean };
+    expect(extPortal.permittedVaultItems).toEqual([]);
+    expect(extPortal.canUseVaultBlindFill).toBe(false);
+
+    const extBlindFill = await runtime.app.request(`/v1/portal/${googleEsc.portalToken}/blind-fill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ field: 'email_otp' }),
+    });
+    expect(extBlindFill.status).toBe(403);
+
+    // 4. MCP protocolVersion negotiation, notifications/initialized -> 202, and non-UUID guard
+    const mcpInit = await runtime.app.request('/mcp', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-11-25' },
+      }),
+    });
+    expect(mcpInit.status).toBe(200);
+    const mcpInitJson = (await mcpInit.json()) as { result: { protocolVersion: string } };
+    expect(mcpInitJson.result.protocolVersion).toBe('2025-11-25');
+
+    const mcpNotify = await runtime.app.request('/mcp', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    expect(mcpNotify.status).toBe(202);
+
+    const mcpBadUuid = await runtime.app.request('/mcp', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'check_owner_reply', arguments: { request_id: 'not-a-uuid' } },
+      }),
+    });
+    expect(mcpBadUuid.status).toBe(200);
+    const mcpBadUuidJson = (await mcpBadUuid.json()) as { result: { isError: boolean } };
+    expect(mcpBadUuidJson.result.isError).toBe(true);
+
+    // 5. core_ops member is forbidden (403) from disarming Kill Switch or changing policy
+    const db = createPgliteDb(pgClient);
+    const [opsUser] = await db
+      .insert(users)
+      .values({
+        email: 'ops@example.com',
+        displayName: 'Core Ops',
+        passwordHash: hashPassword('StrongOpsPassword!1'),
+      })
+      .returning();
+    await db.insert(tenantMemberships).values({
+      tenantId: tenant.id,
+      userId: opsUser!.id,
+      role: 'core_ops',
+    });
+    const opsToken = signCockpitSession(
+      { userId: opsUser!.id, tenantId: tenant.id, email: opsUser!.email, role: 'core_ops' },
+      'test-session-secret-with-at-least-32-chars',
+    );
+    const disarmByOps = await runtime.app.request('/v1/cockpit/kill-switch/disarm', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${opsToken}` },
+    });
+    expect(disarmByOps.status).toBe(403);
+
+    // 6. self_hosted mode blocks public signup once a workspace already exists
+    const selfHosted = createServerRuntime({
+      db,
+      masterKekHex: generateMasterKekHex(),
+      sessionSecret: 'test-session-secret-with-at-least-32-chars',
+      publicBaseUrl: 'http://localhost:7941',
+      publicApiUrl: 'http://localhost:7940',
+      deploymentMode: 'self_hosted',
+    });
+    const secondSignup = await selfHosted.app.request('/v1/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'intruder@example.com',
+        password: 'IntruderPassword!1',
+        displayName: 'Intruder',
+        workspaceName: 'Intruder HQ',
+      }),
+    });
+    expect(secondSignup.status).toBe(403);
   });
 });

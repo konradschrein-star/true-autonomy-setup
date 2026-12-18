@@ -14,8 +14,8 @@ export interface SpecialistSlaJob {
 export interface WebhookDeliveryJob {
   tenantId: string;
   escalationId: string;
+  apiKeyId: string;
   url: string;
-  secret: string;
   payload: unknown;
 }
 
@@ -45,6 +45,9 @@ export class PgBossScheduler implements JobScheduler {
 
   constructor(connectionString: string) {
     this.boss = new PgBoss(connectionString);
+    this.boss.on('error', (err) => {
+      console.error('[true-autonomy/pg-boss] Scheduler error:', err);
+    });
   }
 
   async start(handlers: JobSchedulerHandlers): Promise<void> {

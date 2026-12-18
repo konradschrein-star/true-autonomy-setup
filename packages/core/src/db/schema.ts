@@ -94,7 +94,7 @@ export const tenantPolicySettings = pgTable('tenant_policy_settings', {
   allowedRfbHosts: jsonb('allowed_rfb_hosts')
     .$type<string[]>()
     .notNull()
-    .default(['127.0.0.1', '::1', '100.64.0.0/10']),
+    .default([]),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 

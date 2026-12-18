@@ -13,10 +13,10 @@ import {
   ShieldAlert,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
 import { Badge, Button, Field, Panel, Select, TextArea } from '@/components/ui';
-import { apiRequest, formatCents } from '@/lib/api';
+import { ApiError, apiRequest, formatCents } from '@/lib/api';
 
 interface EscalationItem {
   id: string;
@@ -92,23 +92,51 @@ export default function InboxPage() {
   const [vaultItems, setVaultItems] = useState<{ id: string; label: string; domain: string }[]>([]);
   const [selectedVaultId, setSelectedVaultId] = useState('');
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ text: string; tone: 'good' | 'bad' } | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const deepLinkHandled = useRef(false);
+
+  useEffect(() => {
+    const idParam = new URLSearchParams(window.location.search).get('id');
+    if (idParam) {
+      setSelectedId(idParam);
+    }
+  }, []);
 
   const loadEscalations = useCallback(async () => {
     try {
       const [escData, settingsData] = await Promise.all([
         apiRequest<{ escalations: EscalationItem[] }>('/v1/cockpit/escalations'),
         apiRequest<{
+          vaultItems?: { id: string; label: string; domain: string }[];
           builtInVaultItems?: { id: string; label: string; domain: string }[];
         }>('/v1/cockpit/settings'),
       ]);
       setItems(escData.escalations);
+      setPollError(null);
+
+      // Honor ?id=<escalationId> deep link from Telegram / Bark alerts
+      if (!deepLinkHandled.current) {
+        const idParam = new URLSearchParams(window.location.search).get('id');
+        if (idParam) {
+          deepLinkHandled.current = true;
+          const target = escData.escalations.find((e) => e.id === idParam);
+          if (target) {
+            setSelectedId(target.id);
+            if (!ACTIVE_STATUSES.has(target.status)) {
+              setFilter('all');
+            }
+          }
+        }
+      }
+
       setSelectedId((prev) => prev ?? escData.escalations[0]?.id ?? null);
-      const vItems = settingsData.builtInVaultItems ?? [];
+      const vItems = settingsData.vaultItems ?? settingsData.builtInVaultItems ?? [];
       setVaultItems(vItems);
-      setSelectedVaultId((prev) => prev || vItems[0]?.id || '');
-    } catch {
-      // Handled by CockpitShell auth check
+      setSelectedVaultId((prev) => (prev && vItems.some((v) => v.id === prev) ? prev : vItems[0]?.id || ''));
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return;
+      setPollError(err instanceof Error ? err.message : 'Unable to refresh inbox');
     }
   }, []);
 
@@ -125,6 +153,14 @@ export default function InboxPage() {
   });
 
   const selected = filtered.find((i) => i.id === selectedId) ?? filtered[0] ?? null;
+
+  useEffect(() => {
+    setAttachInfo(null);
+    setPortalLink(null);
+    setMessage('');
+    setChosenOption('');
+    setFeedback(null);
+  }, [selected?.id]);
 
   async function resolve(
     directiveType:
@@ -150,10 +186,11 @@ export default function InboxPage() {
       setMessage('');
       setChosenOption('');
       setAttachInfo(null);
-      setFeedback(`Issued directive: ${directiveType}`);
+      setPortalLink(null);
+      setFeedback({ text: `Issued directive: ${directiveType}`, tone: 'good' });
       await loadEscalations();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Failed to resolve');
+      setFeedback({ text: err instanceof Error ? err.message : 'Failed to resolve', tone: 'bad' });
     } finally {
       setBusy(false);
     }
@@ -162,6 +199,7 @@ export default function InboxPage() {
   async function attachRemote() {
     if (!selected) return;
     setBusy(true);
+    setFeedback(null);
     try {
       const info = await apiRequest<{
         mode: string;
@@ -171,7 +209,7 @@ export default function InboxPage() {
       }>(`/v1/cockpit/escalations/${selected.id}/attach`, { method: 'POST' });
       setAttachInfo(info);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to attach session');
+      setFeedback({ text: err instanceof Error ? err.message : 'Unable to attach session', tone: 'bad' });
     } finally {
       setBusy(false);
     }
@@ -180,16 +218,33 @@ export default function InboxPage() {
   async function mintPortalLink() {
     if (!selected) return;
     setBusy(true);
+    setFeedback(null);
     try {
       const res = await apiRequest<{ portalUrl: string }>(
         `/v1/cockpit/escalations/${selected.id}/portal-link`,
         { method: 'POST' },
       );
       setPortalLink(res.portalUrl);
-      await navigator.clipboard?.writeText(res.portalUrl);
-      setFeedback('Copied single-use Specialist Portal link to clipboard.');
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(res.portalUrl);
+          copied = true;
+        }
+      } catch {
+        copied = false;
+      }
+      setFeedback({
+        text: copied
+          ? 'Copied single-use Specialist Portal link to clipboard.'
+          : 'Generated Specialist Portal link below (copy manually).',
+        tone: 'good',
+      });
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to generate portal link');
+      setFeedback({
+        text: err instanceof Error ? err.message : 'Unable to generate portal link',
+        tone: 'bad',
+      });
     } finally {
       setBusy(false);
     }
@@ -198,6 +253,7 @@ export default function InboxPage() {
   async function ownerBlindFill(field: 'username' | 'password' | 'totp' | 'email_otp') {
     if (!selected) return;
     setBusy(true);
+    setFeedback(null);
     try {
       await apiRequest(`/v1/cockpit/escalations/${selected.id}/blind-fill`, {
         method: 'POST',
@@ -206,9 +262,12 @@ export default function InboxPage() {
           field,
         }),
       });
-      setFeedback(`Injected ${field} server-side into active noVNC session.`);
+      setFeedback({
+        text: `Injected ${field} server-side into active noVNC session.`,
+        tone: 'good',
+      });
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Blind-Fill failed');
+      setFeedback({ text: err instanceof Error ? err.message : 'Blind-Fill failed', tone: 'bad' });
     } finally {
       setBusy(false);
     }
@@ -232,10 +291,13 @@ export default function InboxPage() {
       );
       setSelectedId(res.escalationId);
       setPortalLink(res.portalUrl);
-      setFeedback('Created simulated escalation and dispatched configured channels.');
+      setFeedback({
+        text: 'Created simulated escalation and dispatched configured channels.',
+        tone: 'good',
+      });
       await loadEscalations();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Simulation failed');
+      setFeedback({ text: err instanceof Error ? err.message : 'Simulation failed', tone: 'bad' });
     } finally {
       setBusy(false);
     }
@@ -283,6 +345,12 @@ export default function InboxPage() {
           </Button>
         </div>
       </div>
+
+      {pollError ? (
+        <div className="mb-3 rounded-md border border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_10%,transparent)] px-3 py-2 text-xs text-[var(--bad)]">
+          Unable to refresh escalations: {pollError}
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <Panel className="lg:col-span-5 divide-y divide-[var(--ln)] overflow-hidden">
@@ -453,6 +521,7 @@ export default function InboxPage() {
                   ) : attachInfo.embedUrl ? (
                     <div className="flex flex-col">
                       <iframe
+                        key={attachInfo.embedUrl}
                         src={attachInfo.embedUrl}
                         title="Owner live remote screen"
                         className="w-full h-[360px] border-0 bg-[var(--bg)]"
@@ -602,7 +671,15 @@ export default function InboxPage() {
                 </div>
               )}
 
-              {feedback ? <div className="text-xs text-[var(--ac)]">{feedback}</div> : null}
+              {feedback ? (
+                <div
+                  className={`text-xs ${
+                    feedback.tone === 'bad' ? 'text-[var(--bad)]' : 'text-[var(--good)]'
+                  }`}
+                >
+                  {feedback.text}
+                </div>
+              ) : null}
             </div>
           )}
         </Panel>

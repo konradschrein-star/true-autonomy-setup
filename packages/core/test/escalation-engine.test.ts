@@ -1,6 +1,6 @@
 import { PGlite } from '@electric-sql/pglite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { verifyAuditChain } from '../src/audit/audit-ledger.js';
+import { appendAuditEntry, verifyAuditChain } from '../src/audit/audit-ledger.js';
 import { bootstrapDatabase, createPgliteDb, type TrueAutonomyDb } from '../src/db/client.js';
 import { EscalationEngine } from '../src/escalation/escalation-engine.js';
 import { generateMasterKekHex } from '../src/crypto.js';
@@ -259,5 +259,78 @@ describe('Seam S2: EscalationEngine (PGlite real Postgres)', () => {
     const tamperedCheck = await verifyAuditChain(db, tenant.id);
     expect(tamperedCheck.valid).toBe(false);
     expect(tamperedCheck.brokenAtSeq).toBe(1);
+  });
+
+  it('prevents in-flight HQ decision from overwriting Kill Switch halt and keeps concurrent audit chain intact', async () => {
+    const tenant = await engine.createTenant({
+      slug: 'race-org',
+      name: 'Race Org',
+      policyOverrides: { hqEnabled: true },
+    });
+    const key = await engine.createAgentApiKey(tenant.id, 'worker-race');
+
+    const { escalation } = await engine.submitOwnerRequest(tenant.id, key.id, {
+      idempotency_key: 'inflight-hq-kill-1',
+      kind: 'approval',
+      urgency: 'normal',
+      summary: 'Routine approval while Kill Switch gets armed',
+      spend_estimate_cents: 0,
+      irreversible: false,
+      wait_seconds: 0,
+    });
+    expect(escalation.status).toBe('hq_acting');
+
+    // Owner arms Kill Switch while HQ is still computing
+    await engine.armKillSwitch(tenant.id, 'owner-1', 'Emergency stop');
+
+    // Late HQ resolution MUST be ignored and NEVER overwrite halted_by_kill_switch
+    const lateHq = await engine.applyHqDecision(tenant.id, escalation.id, {
+      action: 'resolve',
+      directiveType: 'approved',
+      message: 'Approved late',
+    });
+    expect(lateHq.ignored).toBe(true);
+    expect(lateHq.escalation.status).toBe('halted_by_kill_switch');
+    expect(lateHq.escalation.directiveType).toBe('terminate_task');
+
+    // Concurrent audit log appends stay strictly serialized and pass verifyAuditChain
+    await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        appendAuditEntry(db, {
+          tenantId: tenant.id,
+          eventType: `concurrent.event.${idx}`,
+          actorKind: 'system',
+          actorId: 'test',
+          payload: { idx },
+        }),
+      ),
+    );
+    const verify = await verifyAuditChain(db, tenant.id);
+    expect(verify.valid).toBe(true);
+    expect(verify.checkedEntries).toBe(12);
+  });
+
+  it('holds unassigned ad-hoc portal handback for Owner review instead of resolving as Owner', async () => {
+    const tenant = await engine.createTenant({ slug: 'adhoc-org', name: 'AdHoc Org' });
+    const key = await engine.createAgentApiKey(tenant.id, 'worker-adhoc');
+
+    const { escalation } = await engine.submitOwnerRequest(tenant.id, key.id, {
+      idempotency_key: 'adhoc-portal-001',
+      kind: 'human_task',
+      urgency: 'normal',
+      summary: 'Solve CAPTCHA via shared portal link',
+      spend_estimate_cents: 0,
+      irreversible: false,
+      remote_session: { mode: 'novnc', rfb_host: '127.0.0.1', rfb_port: 16011 },
+      wait_seconds: 0,
+    });
+
+    const res = await engine.submitAdHocPortalHandback(tenant.id, escalation.id, {
+      directiveType: 'approved',
+      message: 'Done from unassigned link',
+    });
+    expect(res.escalation.status).toBe('awaiting_owner');
+    expect(res.escalation.assignedTier).toBe('owner');
+    expect(res.escalation.resolvedAt).toBeNull();
   });
 });

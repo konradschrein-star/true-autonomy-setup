@@ -23,24 +23,29 @@ Host an HTTP endpoint in your plugin repo (e.g. `http://127.0.0.1:7950/hq-evalua
     "policy_envelope": {
       "allowedDirectives": ["approved", "resume_with_instructions", "handled_externally_resume", "terminate_task"],
       "maxSpendCents": 2000,
+      "hqMaxSpendCents": 2000,
+      "specialistMaxSpendCents": 5000,
       "allowHqScreenAction": true,
       "allowHqBlindFill": true
     },
     "standing_sops": [{ "title": "...", "bodyMarkdown": "..." }],
     "hq_run_token": "ephemeral-scoped-token",
     "hq_callback_base_url": "https://autonomy.example.com/v1/hq-runner",
-    "remote_session_attach_url": "https://autonomy.example.com/portal/..."
+    "remote_session_attach_url": "https://autonomy.example.com/v1/hq-runner/attach"
   }
   ```
-- **Scoped Server-Side Blind-Fill Callback:** While handling a `login_required` escalation, your runner may invoke:
-  ```http
-  POST {hq_callback_base_url}/blind-fill
-  Authorization: Bearer {hq_run_token}
-  Content-Type: application/json
+- **Scoped HQ Runner Callbacks:** While handling a `login_required` or screen escalation, your runner authenticates with `Authorization: Bearer {hq_run_token}` (automatically revoked the moment your runner returns) and may invoke:
+  - `GET {hq_callback_base_url}/vault-items` — lists permitted vault item metadata (`id`, `label`, `domain`, `folder`; zero secrets) scoped to the escalation domain.
+  - `POST {hq_callback_base_url}/attach` — mints a single-use 60s managed noVNC WebSocket attach URL (`{ sessionId, wsUrl, expiresAt }`) when `allowHqScreenAction` is `true`.
+  - `POST {hq_callback_base_url}/blind-fill` — injects a credential or email OTP server-side without returning plaintext:
+    ```http
+    POST {hq_callback_base_url}/blind-fill
+    Authorization: Bearer {hq_run_token}
+    Content-Type: application/json
 
-  { "itemId": "<vault-item-id>", "field": "username | password | totp | email_otp" }
-  ```
-  Core re-checks `PolicyEnvelope`, the hard payment-card block, and the Global Kill Switch on every call.
+    { "itemId": "<vault-item-id>", "field": "username | password | totp | email_otp" }
+    ```
+  Core re-checks `PolicyEnvelope`, domain scoping, the hard payment-card block, and the Global Kill Switch on every call.
 - **Required JSON response:**
   ```json
   {
@@ -69,7 +74,7 @@ Create an inbound verification webhook via `POST /v1/cockpit/verification-inboxe
   "text": "Use code 482910 to verify your sign-in."
 }
 ```
-Core extracts the 4-8 digit OTP, encrypts it with a 5-minute TTL in PostgreSQL, and makes it available strictly through server-side Blind-Fill.
+Core extracts the 4-8 digit OTP, encrypts it in PostgreSQL (default 5-minute read freshness window, pruned after 10 minutes), and makes it available strictly through server-side Blind-Fill.
 
 ### 4. Custom Vault Sidecar Plugin (Bitwarden / Vaultwarden / 1Password / KeePassXC)
 Implement a loopback HTTP bridge exposing the 3 read endpoints of `bw serve`:

@@ -49,7 +49,14 @@ Install `deploy/vps1/nginx-true-autonomy.conf` into `/etc/nginx/sites-available/
 
 ## 3. Claude Code, Codex, Antigravity & Cursor (MCP)
 
-Add this block to your MCP client config (replace URL, key, and your chosen Owner Display Name):
+First build the lightweight stdio MCP bridge on the machine running your agent:
+
+```bash
+pnpm install
+pnpm --filter true-autonomy-mcp build
+```
+
+Then add this block to your MCP client config (replace path, URL, key, and your chosen Owner Display Name):
 
 ```json
 {

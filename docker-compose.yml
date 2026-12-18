@@ -32,13 +32,18 @@ services:
       HOST: 0.0.0.0
       PORT: 7940
       DATABASE_URL: postgres://true_autonomy:${POSTGRES_PASSWORD:-change-me-in-env}@postgres:5432/true_autonomy
-      MASTER_KEK_HEX: ${MASTER_KEK_HEX}
-      SESSION_SECRET: ${SESSION_SECRET}
+      MASTER_KEK_HEX: ${MASTER_KEK_HEX:?Run pnpm setup or set MASTER_KEK_HEX (64 hex chars) in .env}
+      SESSION_SECRET: ${SESSION_SECRET:?Run pnpm setup or set SESSION_SECRET (min 32 chars) in .env}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:7941}
       PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:7940}
-      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-multi_tenant}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-self_hosted}
+      ALLOW_LOCAL_VAULT_BRIDGE: ${ALLOW_LOCAL_VAULT_BRIDGE:-true}
+      BOOTSTRAP_OWNER_EMAIL: ${BOOTSTRAP_OWNER_EMAIL:-}
+      BOOTSTRAP_OWNER_PASSWORD: ${BOOTSTRAP_OWNER_PASSWORD:-}
+      BOOTSTRAP_OWNER_NAME: ${BOOTSTRAP_OWNER_NAME:-Owner}
+      BOOTSTRAP_WORKSPACE_NAME: ${BOOTSTRAP_WORKSPACE_NAME:-Primary Operations}
       NOVNC_ASSETS_DIR: /usr/share/novnc
-      NOVNC_ALLOWED_ORIGINS: ${NOVNC_ALLOWED_ORIGINS:-http://localhost:7941,http://127.0.0.1:7941}
+      NOVNC_ALLOWED_ORIGINS: ${NOVNC_ALLOWED_ORIGINS:-http://localhost:7941,http://127.0.0.1:7941,http://localhost:7940,http://127.0.0.1:7940}
       ENABLE_JOB_WORKERS: ${ENABLE_JOB_WORKERS:-true}
     ports:
       - "127.0.0.1:7940:7940"

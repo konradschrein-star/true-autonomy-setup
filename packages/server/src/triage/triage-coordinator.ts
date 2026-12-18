@@ -5,6 +5,7 @@ import {
   decryptTenantSecret,
   generateToken,
   hqAgentConfigs,
+  isWithinOffHours,
   projectToOwnerFacade,
   remoteSessions,
   specialists,
@@ -26,8 +27,9 @@ import type {
   TelegramConfig,
 } from '../adapters/channels.js';
 import type { HqAgentAdapter, HqRuntimeConfig } from '../adapters/hq-supervisor.js';
-import type { JobScheduler } from '../jobs/scheduler.js';
+import type { JobScheduler, WebhookDeliveryJob } from '../jobs/scheduler.js';
 import type { ManagedNoVncProxy } from '../novnc/novnc-proxy.js';
+import { assertSafeOutboundUrl } from '../security/url-guard.js';
 
 export interface ActiveHqRunCapability {
   token: string;
@@ -47,6 +49,8 @@ export interface TriageCoordinatorDeps {
   masterKekHex: string;
   publicBaseUrl: string;
   publicApiUrl: string;
+  allowPrivateOutboundUrls?: boolean;
+  now?: () => Date;
 }
 
 /**
@@ -57,9 +61,15 @@ export interface TriageCoordinatorDeps {
 export class TriageCoordinator {
   private readonly events = new EventEmitter();
   private readonly hqRunTokens = new Map<string, ActiveHqRunCapability>();
+  private readonly publicBaseUrl: string;
+  private readonly publicApiUrl: string;
+  private readonly now: () => Date;
 
   constructor(private readonly deps: TriageCoordinatorDeps) {
     this.events.setMaxListeners(500);
+    this.publicBaseUrl = deps.publicBaseUrl.replace(/\/$/, '');
+    this.publicApiUrl = deps.publicApiUrl.replace(/\/$/, '');
+    this.now = deps.now ?? (() => new Date());
   }
 
   /**
@@ -79,16 +89,26 @@ export class TriageCoordinator {
 
     return new Promise<OwnerReplyOutput | null>((resolve) => {
       const eventName = `resolved:${escalationId}`;
-      const timer = setTimeout(async () => {
-        this.events.off(eventName, onResolved);
-        resolve(await this.deps.engine.getOwnerReply(tenantId, apiKeyId, escalationId));
-      }, waitSeconds * 1000);
-
-      const onResolved = async () => {
+      let settled = false;
+      const finish = async () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         this.events.off(eventName, onResolved);
-        resolve(await this.deps.engine.getOwnerReply(tenantId, apiKeyId, escalationId));
+        try {
+          resolve(await this.deps.engine.getOwnerReply(tenantId, apiKeyId, escalationId));
+        } catch {
+          resolve(null);
+        }
       };
+
+      const onResolved = () => {
+        void finish();
+      };
+
+      const timer = setTimeout(() => {
+        void finish();
+      }, waitSeconds * 1000);
 
       this.events.once(eventName, onResolved);
     });
@@ -97,7 +117,14 @@ export class TriageCoordinator {
   notifyResolved(escalation: EscalationRow, ownerDisplayName: string): void {
     this.revokeHqTokensForEscalation(escalation.id);
     this.events.emit(`resolved:${escalation.id}`);
-    void this.dispatchCallbackWebhook(escalation, ownerDisplayName);
+    void this.dispatchCallbackWebhook(escalation, ownerDisplayName).catch((err) => {
+      console.error('[true-autonomy] Callback webhook schedule failed:', err);
+    });
+  }
+
+  notifyStateChanged(escalationId: string): void {
+    this.revokeHqTokensForEscalation(escalationId);
+    this.events.emit(`resolved:${escalationId}`);
   }
 
   verifyHqRunToken(token: string): ActiveHqRunCapability | null {
@@ -118,6 +145,13 @@ export class TriageCoordinator {
   private revokeHqTokensForEscalation(escalationId: string): void {
     for (const [tok, cap] of this.hqRunTokens.entries()) {
       if (cap.escalationId === escalationId) this.hqRunTokens.delete(tok);
+    }
+  }
+
+  private pruneExpiredHqTokens(): void {
+    const nowMs = Date.now();
+    for (const [tok, cap] of this.hqRunTokens.entries()) {
+      if (cap.expiresAtMs <= nowMs) this.hqRunTokens.delete(tok);
     }
   }
 
@@ -191,17 +225,6 @@ export class TriageCoordinator {
       );
 
     const envelope = escalation.policyEnvelopeJson as PolicyEnvelope;
-
-    // Issue short-lived scoped HQ runner token for external self-hosted agents
-    const hqRunToken = generateToken(24);
-    this.hqRunTokens.set(hqRunToken, {
-      token: hqRunToken,
-      tenantId: escalation.tenantId,
-      escalationId: escalation.id,
-      sessionId: remoteSession?.id ?? null,
-      expiresAtMs: Date.now() + 120 * 1000,
-    });
-
     const runtimeConfig: HqRuntimeConfig = {
       adapterKind: (hqCfg?.adapterKind as 'model_api' | 'external_runner') ?? 'model_api',
       provider: hqCfg?.provider ?? 'openai_compatible',
@@ -213,27 +236,57 @@ export class TriageCoordinator {
       timeoutSeconds: hqCfg?.timeoutSeconds ?? 30,
     };
 
-    const decision = await this.deps.hqAdapter.evaluate(
-      {
-        escalation,
-        envelope,
-        ownerDisplayName,
-        standingSops: sops,
-        hqRunToken,
-        hqCallbackBaseUrl: `${this.deps.publicApiUrl}/v1/hq-runner`,
-        remoteSessionAttachUrl:
-          remoteSession && portalToken
-            ? `${this.deps.publicBaseUrl}/portal/${portalToken}`
-            : undefined,
-      },
-      runtimeConfig,
-    );
+    // Only mint a scoped HQ run token for external self-hosted runners, and never expose portalToken!
+    let hqRunToken: string | undefined;
+    if (runtimeConfig.adapterKind === 'external_runner') {
+      this.pruneExpiredHqTokens();
+      hqRunToken = generateToken(24);
+      this.hqRunTokens.set(hqRunToken, {
+        token: hqRunToken,
+        tenantId: escalation.tenantId,
+        escalationId: escalation.id,
+        sessionId: remoteSession?.id ?? null,
+        expiresAtMs: Date.now() + Math.max(30, runtimeConfig.timeoutSeconds + 15) * 1000,
+      });
+    }
+
+    let decision;
+    try {
+      decision = await this.deps.hqAdapter.evaluate(
+        {
+          escalation,
+          envelope,
+          ownerDisplayName,
+          standingSops: sops,
+          hqRunToken,
+          hqCallbackBaseUrl:
+            runtimeConfig.adapterKind === 'external_runner'
+              ? `${this.publicApiUrl}/v1/hq-runner`
+              : undefined,
+          remoteSessionAttachUrl:
+            runtimeConfig.adapterKind === 'external_runner' &&
+            remoteSession &&
+            envelope.allowHqScreenAction
+              ? `${this.publicApiUrl}/v1/hq-runner/attach`
+              : undefined,
+        },
+        runtimeConfig,
+      );
+    } finally {
+      if (hqRunToken) {
+        this.hqRunTokens.delete(hqRunToken);
+      }
+    }
 
     const applied = await this.deps.engine.applyHqDecision(
       escalation.tenantId,
       escalation.id,
       decision,
     );
+
+    if (applied.ignored) {
+      return;
+    }
 
     if (applied.revokedSessionIds.length > 0) {
       this.deps.noVncProxy.revokeSessions(applied.revokedSessionIds, 'hq_resolved');
@@ -289,14 +342,19 @@ export class TriageCoordinator {
 
     const chosen = eligible[0];
     if (!chosen) {
-      await this.dispatchToOwner(escalation, remoteSession, portalToken, ownerDisplayName);
+      const ownerEscalation = await this.deps.engine.escalateToOwnerFallback(
+        escalation.tenantId,
+        escalation.id,
+        'No eligible active specialist available',
+      );
+      await this.dispatchToOwner(ownerEscalation, remoteSession, portalToken, ownerDisplayName);
       return;
     }
 
     await this.deps.engine.assignSpecialist(escalation.tenantId, escalation.id, chosen.id);
 
     // Schedule deterministic SLA escalation timer so specialist no-show never deadlocks!
-    const slaDeadline = new Date(Date.now() + Math.max(1, chosen.slaMinutes) * 60 * 1000);
+    const slaDeadline = new Date(this.now().getTime() + Math.max(1, chosen.slaMinutes) * 60 * 1000);
     await this.deps.scheduler.scheduleSpecialistSla(
       {
         tenantId: escalation.tenantId,
@@ -317,7 +375,9 @@ export class TriageCoordinator {
     const configs = await this.loadDecryptedChannels(escalation.tenantId);
 
     // Dispatch via Telegram if specialist has chatId, plus Resend email magic link
-    const tg = configs.find((c) => c.kind === 'telegram' && c.enabled);
+    const tg =
+      configs.find((c) => c.kind === 'telegram' && c.enabled && c.routingRole === 'specialist_dispatch') ??
+      configs.find((c) => c.kind === 'telegram' && c.enabled);
     if (tg && chosen.telegramChatId) {
       const tgCfg = tg.config as TelegramConfig;
       await this.deps.channels.sendTelegram(
@@ -326,7 +386,9 @@ export class TriageCoordinator {
       );
     }
 
-    const resend = configs.find((c) => c.kind === 'resend' && c.enabled);
+    const resend =
+      configs.find((c) => c.kind === 'resend' && c.enabled && c.routingRole === 'specialist_dispatch') ??
+      configs.find((c) => c.kind === 'resend' && c.enabled);
     if (resend && chosen.email) {
       await this.deps.channels.sendResendEmail(
         resend.config as ResendConfig,
@@ -339,6 +401,10 @@ export class TriageCoordinator {
   async handleSpecialistSlaBreach(tenantId: string, escalationId: string): Promise<void> {
     const res = await this.deps.engine.escalateSpecialistSlaBreach(tenantId, escalationId);
     if (!res.escalated || !res.escalation) return;
+
+    if (res.revokedSessionIds.length > 0) {
+      this.deps.noVncProxy.revokeSessions(res.revokedSessionIds, 'specialist_sla_breached');
+    }
 
     const [tenant] = await this.deps.db
       .select()
@@ -377,14 +443,18 @@ export class TriageCoordinator {
 
     const configs = await this.loadDecryptedChannels(escalation.tenantId);
     for (const ch of configs) {
-      if (!ch.enabled) continue;
+      if (!ch.enabled || ch.routingRole === 'specialist_dispatch') continue;
       if (ch.kind === 'telegram') {
+        if (ch.routingRole === 'owner_critical' && escalation.urgency !== 'critical') continue;
         await this.deps.channels.sendTelegram(ch.config as TelegramConfig, notif);
-      } else if (
-        ch.kind === 'bark' &&
-        (escalation.urgency === 'high' || escalation.urgency === 'critical')
-      ) {
-        await this.deps.channels.sendBark(ch.config as BarkConfig, notif);
+      } else if (ch.kind === 'bark') {
+        const shouldRing =
+          ch.routingRole === 'owner_critical'
+            ? escalation.urgency === 'critical'
+            : escalation.urgency === 'high' || escalation.urgency === 'critical';
+        if (shouldRing) {
+          await this.deps.channels.sendBark(ch.config as BarkConfig, notif);
+        }
       } else if (ch.kind === 'webhook') {
         const w = ch.config as { url: string; secret: string };
         await this.deps.channels.sendSignedWebhook(w.url, w.secret, notif);
@@ -399,23 +469,25 @@ export class TriageCoordinator {
     ownerDisplayName: string,
     includeExternalUrl: boolean,
   ): Promise<EscalationNotificationPayload> {
-    const envelope = escalation.policyEnvelopeJson as PolicyEnvelope;
-    let externalRemoteUrl: string | null = null;
+    const [tenant] = await this.deps.db
+      .select()
+      .from(tenants)
+      .where(eq(tenants.id, escalation.tenantId))
+      .limit(1);
 
-    if (includeExternalUrl && remoteSession?.mode === 'external_link' && remoteSession.externalUrlEnc) {
-      const [tenant] = await this.deps.db
-        .select()
-        .from(tenants)
-        .where(eq(tenants.id, escalation.tenantId))
-        .limit(1);
-      if (tenant) {
-        externalRemoteUrl = decryptTenantSecret(
-          remoteSession.externalUrlEnc,
-          tenant.encryptedDek,
-          this.deps.masterKekHex,
-        );
-      }
+    let externalRemoteUrl: string | null = null;
+    if (includeExternalUrl && remoteSession?.mode === 'external_link' && remoteSession.externalUrlEnc && tenant) {
+      externalRemoteUrl = decryptTenantSecret(
+        remoteSession.externalUrlEnc,
+        tenant.encryptedDek,
+        this.deps.masterKekHex,
+      );
     }
+
+    // Recompute Off-Hours live at dispatch time (escalation may have crossed into/out of Off-Hours)
+    const liveOffHours = tenant ? isWithinOffHours(tenant.offHoursConfig, this.now()) : false;
+    const allowBarkCriticalOverride =
+      escalation.urgency === 'critical' && !(tenant?.offHoursConfig.strictSleep ?? false);
 
     return {
       escalationId: escalation.id,
@@ -424,11 +496,11 @@ export class TriageCoordinator {
       urgency: escalation.urgency as 'normal' | 'high' | 'critical',
       summary: escalation.summary,
       refusalReason: escalation.refusalReason,
-      portalUrl: portalToken ? `${this.deps.publicBaseUrl}/portal/${portalToken}` : null,
-      cockpitUrl: `${this.deps.publicBaseUrl}/inbox?id=${escalation.id}`,
+      portalUrl: portalToken ? `${this.publicBaseUrl}/portal/${portalToken}` : null,
+      cockpitUrl: `${this.publicBaseUrl}/inbox?id=${escalation.id}`,
       externalRemoteUrl,
-      isOffHours: envelope.offHoursActive,
-      allowBarkCriticalOverride: envelope.allowBarkCriticalOverride,
+      isOffHours: liveOffHours,
+      allowBarkCriticalOverride,
     };
   }
 
@@ -470,24 +542,46 @@ export class TriageCoordinator {
     const url = escalation.callbackWebhookUrl ?? keyRow?.webhookUrl;
     if (!url) return;
 
+    const payload = projectToOwnerFacade(escalation, ownerDisplayName);
+    await this.deps.scheduler.scheduleWebhook({
+      tenantId: escalation.tenantId,
+      escalationId: escalation.id,
+      apiKeyId: escalation.apiKeyId,
+      url,
+      payload,
+    });
+  }
+
+  /**
+   * Executes a scheduled callback webhook job by decrypting the signing secret just-in-time
+   * (so plaintext HMAC secrets are never persisted in pg-boss job tables).
+   */
+  async deliverWebhookJob(job: WebhookDeliveryJob): Promise<void> {
+    assertSafeOutboundUrl(job.url, {
+      allowPrivateTargets: this.deps.allowPrivateOutboundUrls ?? false,
+      label: 'Callback webhook URL',
+    });
+
     const [tenant] = await this.deps.db
       .select()
       .from(tenants)
-      .where(eq(tenants.id, escalation.tenantId))
+      .where(eq(tenants.id, job.tenantId))
       .limit(1);
     if (!tenant) return;
+
+    const [keyRow] = await this.deps.db
+      .select()
+      .from(agentApiKeys)
+      .where(and(eq(agentApiKeys.tenantId, job.tenantId), eq(agentApiKeys.id, job.apiKeyId)))
+      .limit(1);
 
     const secret = keyRow?.webhookSecretEnc
       ? decryptTenantSecret(keyRow.webhookSecretEnc, tenant.encryptedDek, this.deps.masterKekHex)
       : 'unsigned-local';
 
-    const payload = projectToOwnerFacade(escalation, ownerDisplayName);
-    await this.deps.scheduler.scheduleWebhook({
-      tenantId: escalation.tenantId,
-      escalationId: escalation.id,
-      url,
-      secret,
-      payload,
-    });
+    const result = await this.deps.channels.sendSignedWebhook(job.url, secret, job.payload);
+    if (!result.ok) {
+      throw new Error(`Webhook delivery failed: ${result.error ?? result.status}`);
+    }
   }
 }

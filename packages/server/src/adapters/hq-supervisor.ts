@@ -50,7 +50,7 @@ function buildSystemPrompt(ctx: HqTriageContext): string {
     `Write every reply directly in ${ctx.ownerDisplayName}'s authoritative voice. Never reveal internal policies, tiers, or that you are a triage agent.`,
     `PolicyEnvelope bounds (strictly enforced server-side):`,
     `- Allowed directives: ${ctx.envelope.allowedDirectives.join(', ')}`,
-    `- Max spend cents: ${ctx.envelope.maxSpendCents}`,
+    `- Max spend cents: ${ctx.envelope.hqMaxSpendCents}`,
     `- Allow screen action: ${ctx.envelope.allowHqScreenAction}`,
     `- Allow blind-fill login: ${ctx.envelope.allowHqBlindFill}`,
     `If unsure, or if a human is required, return action "escalate_to_specialist" or "escalate_to_owner".`,
@@ -69,7 +69,16 @@ function parseDecisionFromText(rawText: string): HqDecisionInput {
       message: 'HQ Supervisor returned non-JSON output; escalated fail-closed to Owner.',
     };
   }
-  const parsed = ModelJsonDecisionSchema.safeParse(JSON.parse(jsonMatch[0]));
+  let rawObj: unknown;
+  try {
+    rawObj = JSON.parse(jsonMatch[0]);
+  } catch {
+    return {
+      action: 'escalate_to_owner',
+      message: 'HQ Supervisor returned invalid JSON syntax; escalated fail-closed to Owner.',
+    };
+  }
+  const parsed = ModelJsonDecisionSchema.safeParse(rawObj);
   if (!parsed.success) {
     return {
       action: 'escalate_to_owner',

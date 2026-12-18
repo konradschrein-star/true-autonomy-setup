@@ -31,6 +31,43 @@ export function clearStoredToken(): void {
   window.localStorage.removeItem(TOKEN_STORAGE_KEY);
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+function formatErrorPayload(errorVal: unknown, status: number): string {
+  if (typeof errorVal === 'string' && errorVal.trim()) {
+    return errorVal;
+  }
+  if (errorVal && typeof errorVal === 'object') {
+    const obj = errorVal as {
+      formErrors?: unknown;
+      fieldErrors?: Record<string, unknown>;
+    };
+    const parts: string[] = [];
+    if (Array.isArray(obj.formErrors)) {
+      for (const msg of obj.formErrors) {
+        if (typeof msg === 'string' && msg) parts.push(msg);
+      }
+    }
+    if (obj.fieldErrors && typeof obj.fieldErrors === 'object') {
+      for (const [field, msgs] of Object.entries(obj.fieldErrors)) {
+        if (Array.isArray(msgs) && msgs.length > 0) {
+          parts.push(`${field}: ${msgs.filter((m) => typeof m === 'string').join(', ')}`);
+        }
+      }
+    }
+    if (parts.length > 0) return parts.join('; ');
+  }
+  return `Request failed with HTTP ${status}`;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit & { auth?: boolean } = {},
@@ -55,8 +92,9 @@ export async function apiRequest<T>(
       headers: reqHeaders,
     });
   } catch (err) {
-    throw new Error(
+    throw new ApiError(
       err instanceof Error ? `Network error: ${err.message}` : 'Unable to reach control plane',
+      0,
     );
   }
 
@@ -69,12 +107,8 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
-    const errMsg =
-      (data as { error?: unknown } | null)?.error &&
-      typeof (data as { error?: unknown }).error === 'string'
-        ? String((data as { error?: unknown }).error)
-        : `Request failed with HTTP ${res.status}`;
-    throw new Error(errMsg);
+    const errMsg = formatErrorPayload((data as { error?: unknown } | null)?.error, res.status);
+    throw new ApiError(errMsg, res.status);
   }
 
   return data as T;

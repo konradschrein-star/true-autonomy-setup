@@ -3,6 +3,7 @@ import { hmacSha256Hex } from '@true-autonomy/core';
 export interface TelegramConfig {
   botToken: string;
   chatId: string;
+  webhookSecret?: string;
 }
 
 export interface BarkConfig {
@@ -54,7 +55,12 @@ export interface ChannelDispatcher {
 }
 
 function escapeHtml(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export function createLiveChannelDispatcher(
@@ -70,12 +76,12 @@ export function createLiveChannelDispatcher(
         lines.push(`<b>Agent Refusal:</b> ${escapeHtml(payload.refusalReason)}`);
       }
       if (payload.portalUrl) {
-        lines.push(`<a href="${payload.portalUrl}">Open Screen / Login Portal</a>`);
+        lines.push(`<a href="${escapeHtml(payload.portalUrl)}">Open Screen / Login Portal</a>`);
       }
       if (payload.externalRemoteUrl) {
-        lines.push(`<a href="${payload.externalRemoteUrl}">Open External Remote Link</a>`);
+        lines.push(`<a href="${escapeHtml(payload.externalRemoteUrl)}">Open External Remote Link</a>`);
       }
-      lines.push(`<a href="${payload.cockpitUrl}">Open in Cockpit</a>`);
+      lines.push(`<a href="${escapeHtml(payload.cockpitUrl)}">Open in Cockpit</a>`);
 
       const inlineKeyboard = [
         [
@@ -144,7 +150,7 @@ export function createLiveChannelDispatcher(
           signal: AbortSignal.timeout(10000),
         });
         if (!res.ok) {
-          return { ok: false, channel: 'bark', status: res.status, error: await res.text() };
+          return { ok: false, channel: 'bark', status: res.status, error: `Bark push failed (HTTP ${res.status})` };
         }
         return { ok: true, channel: 'bark', status: res.status };
       } catch (err) {
@@ -170,7 +176,7 @@ export function createLiveChannelDispatcher(
             from: config.fromEmail,
             to: [toEmail],
             subject: `[${payload.urgency.toUpperCase()}] Action requested: ${payload.summary.slice(0, 80)}`,
-            html: `<p><strong>Task:</strong> ${escapeHtml(payload.summary)}</p><p><a href="${link}">Open Handoff Portal</a></p>`,
+            html: `<p><strong>Task:</strong> ${escapeHtml(payload.summary)}</p><p><a href="${escapeHtml(link)}">Open Handoff Portal</a></p>`,
           }),
           signal: AbortSignal.timeout(10000),
         });
@@ -204,7 +210,7 @@ export function createLiveChannelDispatcher(
           signal: AbortSignal.timeout(10000),
         });
         if (!res.ok) {
-          return { ok: false, channel: 'webhook', status: res.status, error: await res.text() };
+          return { ok: false, channel: 'webhook', status: res.status, error: `Webhook returned HTTP ${res.status}` };
         }
         return { ok: true, channel: 'webhook', status: res.status };
       } catch (err) {

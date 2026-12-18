@@ -1,7 +1,9 @@
 import {
   builtInVaultItems,
   decryptTenantSecret,
+  domainsRelated,
   encryptTenantSecret,
+  normalizeDomain,
   tenants,
   vaultConfigs,
   verificationInboxes,
@@ -15,6 +17,7 @@ import {
   type VerificationInboxAdapter,
 } from '@true-autonomy/core';
 import { and, desc, eq, gte, lt } from 'drizzle-orm';
+import { assertSafeOutboundUrl } from '../security/url-guard.js';
 
 /**
  * Live Bitwarden / Vaultwarden adapter over `bw serve` (zero two-way sync!).
@@ -27,11 +30,12 @@ export class BitwardenServeVaultAdapter implements VaultAdapter {
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
 
-  private headers() {
-    return {
-      Authorization: `Bearer ${this.sessionToken}`,
-      Accept: 'application/json',
-    };
+  private headers(): Record<string, string> {
+    const hdrs: Record<string, string> = { Accept: 'application/json' };
+    if (this.sessionToken.trim().length > 0) {
+      hdrs.Authorization = `Bearer ${this.sessionToken}`;
+    }
+    return hdrs;
   }
 
   private mapType(bwType: number): VaultItemType {
@@ -41,17 +45,44 @@ export class BitwardenServeVaultAdapter implements VaultAdapter {
     return 'identity';
   }
 
+  private async loadFolderMap(base: string): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    try {
+      const res = await this.fetchImpl(`${base}/list/object/folders`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return map;
+      const json = (await res.json()) as {
+        success?: boolean;
+        data?: { data?: { id?: string | null; name?: string }[] };
+      };
+      if (json.success === false) return map;
+      for (const f of json.data?.data ?? []) {
+        if (f.id && f.name) map.set(f.id, f.name);
+      }
+    } catch {
+      // Best-effort folder resolution; falls back to folderId
+    }
+    return map;
+  }
+
   async listItems(): Promise<VaultItemSummary[]> {
     try {
       const base = this.endpointUrl.replace(/\/$/, '');
-      const res = await this.fetchImpl(`${base}/list/object/items`, {
-        headers: this.headers(),
-        signal: AbortSignal.timeout(8000),
-      });
+      const [res, folderMap] = await Promise.all([
+        this.fetchImpl(`${base}/list/object/items`, {
+          headers: this.headers(),
+          signal: AbortSignal.timeout(8000),
+        }),
+        this.loadFolderMap(base),
+      ]);
       if (!res.ok) {
         throw new Error(`Bitwarden bw serve list failed: HTTP ${res.status}`);
       }
       const json = (await res.json()) as {
+        success?: boolean;
+        message?: string;
         data?: {
           data?: {
             id: string;
@@ -63,25 +94,32 @@ export class BitwardenServeVaultAdapter implements VaultAdapter {
           }[];
         };
       };
+      if (json.success === false) {
+        throw new Error(json.message ?? 'Bitwarden bw serve returned success=false.');
+      }
 
       const rawItems = json.data?.data ?? [];
       return rawItems.map((item) => {
-        const uri = item.login?.uris?.[0]?.uri ?? '';
         let domain = '';
-        try {
-          domain = uri ? new URL(uri.startsWith('http') ? uri : `https://${uri}`).hostname : '';
-        } catch {
-          domain = uri;
+        for (const entry of item.login?.uris ?? []) {
+          const uri = entry?.uri?.trim();
+          if (!uri) continue;
+          const normalized = normalizeDomain(uri);
+          if (normalized) {
+            domain = normalized;
+            break;
+          }
         }
         const humanOnlyField = item.fields?.some(
           (f) => f.name?.toLowerCase() === 'human_only' && f.value?.toLowerCase() === 'true',
         );
+        const folderName = item.folderId ? (folderMap.get(item.folderId) ?? item.folderId) : 'default';
         return {
           id: item.id,
           label: item.name,
           itemType: this.mapType(item.type),
           domain,
-          folder: item.folderId ?? 'default',
+          folder: folderName,
           humanOnly: Boolean(humanOnlyField),
         };
       });
@@ -101,11 +139,14 @@ export class BitwardenServeVaultAdapter implements VaultAdapter {
       });
       if (!res.ok) return null;
       const json = (await res.json()) as {
+        success?: boolean;
         data?: {
           type?: number;
           login?: { username?: string; password?: string; totp?: string };
         };
       };
+      if (json.success === false) return null;
+
       // Defense-in-depth card rejection at adapter level too
       if (json.data?.type === 3) {
         throw new Error('Payment cards are permanently blocked from Vault Blind-Fill.');
@@ -119,11 +160,13 @@ export class BitwardenServeVaultAdapter implements VaultAdapter {
             { headers: this.headers(), signal: AbortSignal.timeout(5000) },
           );
           if (totpRes.ok) {
-            const totpJson = (await totpRes.json()) as { data?: { data?: string } };
-            liveTotpCode = totpJson.data?.data;
+            const totpJson = (await totpRes.json()) as { success?: boolean; data?: { data?: string } };
+            if (totpJson.success !== false) {
+              liveTotpCode = totpJson.data?.data;
+            }
           }
         } catch {
-          // Fall back to local TOTP computation if seed is standard base32
+          // Fall back to local TOTP computation if seed is standard base32 / otpauth://
         }
       }
 
@@ -159,10 +202,11 @@ export class BuiltInEncryptedVaultAdapter implements VaultAdapter {
     return rows.map((r) => ({
       id: r.id,
       label: r.label,
-      itemType: (r.itemType as VaultItemType) === 'card' ? 'card' : 'login',
+      itemType: (r.itemType as VaultItemType) || 'login',
       domain: r.domain,
       folder: r.folder,
       humanOnly: r.humanOnly,
+      allowHqAutologin: r.allowHqAutologin,
     }));
   }
 
@@ -204,6 +248,7 @@ export class TenantVaultAdapterRouter implements VaultAdapter {
     private readonly db: TrueAutonomyDb,
     private readonly masterKekHex: string,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly allowLocalVaultBridge = true,
   ) {
     this.builtIn = new BuiltInEncryptedVaultAdapter(db, masterKekHex);
   }
@@ -215,18 +260,20 @@ export class TenantVaultAdapterRouter implements VaultAdapter {
       .where(eq(vaultConfigs.tenantId, tenantId))
       .limit(1);
 
-    if (cfg?.adapterKind === 'bitwarden_serve' && cfg.sessionSecretEnc) {
+    if (cfg?.adapterKind === 'bitwarden_serve') {
+      assertSafeOutboundUrl(cfg.endpointUrl, {
+        allowPrivateTargets: this.allowLocalVaultBridge,
+        label: 'Bitwarden endpointUrl',
+      });
       const [tenant] = await this.db
         .select()
         .from(tenants)
         .where(eq(tenants.id, tenantId))
         .limit(1);
       if (tenant) {
-        const sessionToken = decryptTenantSecret(
-          cfg.sessionSecretEnc,
-          tenant.encryptedDek,
-          this.masterKekHex,
-        );
+        const sessionToken = cfg.sessionSecretEnc
+          ? decryptTenantSecret(cfg.sessionSecretEnc, tenant.encryptedDek, this.masterKekHex)
+          : '';
         return new BitwardenServeVaultAdapter(cfg.endpointUrl, sessionToken, this.fetchImpl);
       }
     }
@@ -283,18 +330,19 @@ export class PostgresVerificationInbox implements VerificationInboxAdapter {
     subject: string;
     textBody: string;
     receivedAt?: Date;
-  }): Promise<{ stored: boolean; codeFound: boolean }> {
+  }): Promise<{ stored: boolean; codeFound: boolean; senderDomain: string }> {
+    const rawDomain = (params.fromEmail.split('@')[1] ?? '').replace(/[>\s].*$/, '').trim().toLowerCase();
+    const senderDomain = normalizeDomain(rawDomain);
     const code = extractVerificationCode(params.subject, params.textBody);
-    if (!code) return { stored: false, codeFound: false };
+    if (!code) return { stored: false, codeFound: false, senderDomain };
 
     const [tenant] = await this.db
       .select()
       .from(tenants)
       .where(eq(tenants.id, params.tenantId))
       .limit(1);
-    if (!tenant) return { stored: false, codeFound: false };
+    if (!tenant) return { stored: false, codeFound: false, senderDomain };
 
-    const senderDomain = (params.fromEmail.split('@')[1] ?? '').trim().toLowerCase();
     const now = params.receivedAt ?? new Date();
     const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
 
@@ -311,7 +359,7 @@ export class PostgresVerificationInbox implements VerificationInboxAdapter {
       .delete(verificationOtps)
       .where(and(eq(verificationOtps.tenantId, params.tenantId), lt(verificationOtps.expiresAt, now)));
 
-    return { stored: true, codeFound: true };
+    return { stored: true, codeFound: true, senderDomain };
   }
 
   async fetchLatestCode(params: {
@@ -326,7 +374,7 @@ export class PostgresVerificationInbox implements VerificationInboxAdapter {
       .limit(1);
     if (!tenant) return null;
 
-    const wantedDomain = params.senderDomain?.trim().toLowerCase();
+    const wantedDomain = params.senderDomain ? normalizeDomain(params.senderDomain) : '';
     const rows = await this.db
       .select()
       .from(verificationOtps)
@@ -340,11 +388,7 @@ export class PostgresVerificationInbox implements VerificationInboxAdapter {
       .limit(20);
 
     for (const row of rows) {
-      if (
-        wantedDomain &&
-        row.senderDomain !== wantedDomain &&
-        !row.senderDomain.endsWith(`.${wantedDomain}`)
-      ) {
+      if (wantedDomain && !domainsRelated(row.senderDomain, wantedDomain)) {
         continue;
       }
       return {
@@ -373,7 +417,9 @@ export class PostgresVerificationInbox implements VerificationInboxAdapter {
           decryptTenantSecret(gmail.credentialsEnc, tenant.encryptedDek, this.masterKekHex),
         ) as { accessToken?: string };
         if (creds.accessToken) {
-          const q = wantedDomain ? `from:${wantedDomain} newer_than:5m` : 'newer_than:5m';
+          const safeGmailDomain =
+            wantedDomain && /^[a-z0-9.-]+$/i.test(wantedDomain) ? wantedDomain : '';
+          const q = safeGmailDomain ? `from:${safeGmailDomain} newer_than:5m` : 'newer_than:5m';
           const listRes = await this.fetchImpl(
             `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5&q=${encodeURIComponent(q)}`,
             {
@@ -405,9 +451,13 @@ export class PostgresVerificationInbox implements VerificationInboxAdapter {
               const code = extractVerificationCode(subj, msgJson.snippet ?? '');
               if (code) {
                 const domainMatch = from.match(/@([a-z0-9.-]+)/i);
+                const resolvedDomain = normalizeDomain(domainMatch?.[1] ?? safeGmailDomain);
+                if (wantedDomain && resolvedDomain && !domainsRelated(resolvedDomain, wantedDomain)) {
+                  continue;
+                }
                 return {
                   code,
-                  senderDomain: (domainMatch?.[1] ?? wantedDomain ?? '').toLowerCase(),
+                  senderDomain: resolvedDomain,
                   receivedAt: msgJson.internalDate
                     ? new Date(Number(msgJson.internalDate))
                     : new Date(),
@@ -438,7 +488,7 @@ export class InMemoryVerificationInbox implements VerificationInboxAdapter {
     const code = extractVerificationCode(params.subject, params.textBody);
     if (!code) return { stored: false, codeFound: false };
 
-    const senderDomain = (params.fromEmail.split('@')[1] ?? '').trim().toLowerCase();
+    const senderDomain = normalizeDomain(params.fromEmail.split('@')[1] ?? '');
     const now = params.receivedAt ?? new Date();
     this.entries.push({
       tenantId: params.tenantId,
@@ -456,17 +506,13 @@ export class InMemoryVerificationInbox implements VerificationInboxAdapter {
     since: Date;
   }): Promise<VerificationCodeMatch | null> {
     this.pruneExpired(new Date());
-    const wantedDomain = params.senderDomain?.trim().toLowerCase();
+    const wantedDomain = params.senderDomain ? normalizeDomain(params.senderDomain) : '';
 
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const entry = this.entries[i]!;
       if (entry.tenantId !== params.tenantId) continue;
       if (entry.receivedAt.getTime() < params.since.getTime()) continue;
-      if (
-        wantedDomain &&
-        entry.senderDomain !== wantedDomain &&
-        !entry.senderDomain.endsWith(`.${wantedDomain}`)
-      ) {
+      if (wantedDomain && !domainsRelated(entry.senderDomain, wantedDomain)) {
         continue;
       }
       return {

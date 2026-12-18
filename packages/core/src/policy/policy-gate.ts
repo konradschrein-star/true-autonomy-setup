@@ -31,11 +31,24 @@ const TIER_RANK: Record<ResolutionTier, number> = {
   owner: 3,
 };
 
-function normalizeDomain(raw: string): string {
-  return raw.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] ?? '';
+/**
+ * Normalizes a domain or URL to a canonical lowercase hostname (no port, no trailing dot,
+ * no userinfo/path/query). Returns empty string on invalid input so callers fail closed.
+ */
+export function normalizeDomain(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const host = new URL(candidate).hostname.toLowerCase().replace(/\.+$/, '');
+    if (!host || !/^[a-z0-9.-]+$/.test(host)) return '';
+    return host;
+  } catch {
+    return '';
+  }
 }
 
-function domainMatches(target: string, patterns: readonly string[]): boolean {
+export function domainMatches(target: string, patterns: readonly string[]): boolean {
   const cleanTarget = normalizeDomain(target);
   if (!cleanTarget) return false;
   return patterns.some((raw) => {
@@ -43,6 +56,17 @@ function domainMatches(target: string, patterns: readonly string[]): boolean {
     if (!pattern) return false;
     return cleanTarget === pattern || cleanTarget.endsWith(`.${pattern}`);
   });
+}
+
+/**
+ * Bidirectional subdomain/apex match (e.g., `accounts.google.com` <-> `google.com`),
+ * requiring both hostnames to contain at least one dot so bare TLDs never match.
+ */
+export function domainsRelated(a: string, b: string): boolean {
+  const cleanA = normalizeDomain(a);
+  const cleanB = normalizeDomain(b);
+  if (!cleanA || !cleanB || !cleanA.includes('.') || !cleanB.includes('.')) return false;
+  return cleanA === cleanB || cleanA.endsWith(`.${cleanB}`) || cleanB.endsWith(`.${cleanA}`);
 }
 
 function parseHHMM(hhmm: string): number {
@@ -118,8 +142,8 @@ export function isWithinOffHours(config: OffHoursConfig, now: Date): boolean {
 function ruleMatches(rule: PolicyRuleDefinition, input: ContactOwnerInput): boolean {
   if (!rule.enabled) return false;
   const m = rule.match;
-  if (m.kinds && !m.kinds.includes(input.kind)) return false;
-  if (m.urgencies && !m.urgencies.includes(input.urgency)) return false;
+  if (m.kinds && m.kinds.length > 0 && !m.kinds.includes(input.kind)) return false;
+  if (m.urgencies && m.urgencies.length > 0 && !m.urgencies.includes(input.urgency)) return false;
   if (m.irreversible !== undefined && m.irreversible !== input.irreversible) return false;
   if (m.minSpendCents !== undefined && input.spend_estimate_cents < m.minSpendCents) {
     return false;
@@ -161,6 +185,8 @@ export function evaluatePolicyGate(
       startingTier: null,
       allowedDirectives: ['terminate_task'],
       maxSpendCents: 0,
+      hqMaxSpendCents: 0,
+      specialistMaxSpendCents: 0,
       allowHqScreenAction: false,
       allowHqBlindFill: false,
       allowUnmanagedRemoteLinkForSpecialist: false,
@@ -180,7 +206,20 @@ export function evaluatePolicyGate(
   let allowedDirectives: DirectiveType[] = [...ALL_DIRECTIVES];
   let allowHqScreenAction = settings.hqEnabled && settings.hqCanActOnScreen;
   let allowHqBlindFill = settings.hqEnabled && settings.hqCanBlindFillVault;
-  let maxSpendCents = settings.vaSingleSpendCapCents;
+  let hqMaxSpendCents = Math.max(
+    0,
+    Math.min(
+      settings.hqSingleSpendCapCents,
+      settings.hqDailySpendCapCents - spend.hqDailySpentCents,
+    ),
+  );
+  let specialistMaxSpendCents = Math.max(
+    0,
+    Math.min(
+      settings.vaSingleSpendCapCents,
+      settings.vaDailySpendCapCents - spend.vaDailySpentCents,
+    ),
+  );
   let requireHandbackRevalidation = false;
   let hardDenied = false;
   let ttlSeconds = settings.defaultTtlSeconds;
@@ -280,7 +319,14 @@ export function evaluatePolicyGate(
       raiseMinTier(act.forceMinTier, `Rule "${rule.name}" enforced minimum tier ${act.forceMinTier}.`);
     }
     if (act.maxAutoSpendCents !== undefined) {
-      maxSpendCents = Math.min(maxSpendCents, act.maxAutoSpendCents);
+      hqMaxSpendCents = Math.min(hqMaxSpendCents, act.maxAutoSpendCents);
+      specialistMaxSpendCents = Math.min(specialistMaxSpendCents, act.maxAutoSpendCents);
+      if (reqSpend > act.maxAutoSpendCents) {
+        raiseMinTier(
+          'owner',
+          `Rule "${rule.name}" caps automated spend at ${act.maxAutoSpendCents}c.`,
+        );
+      }
     }
     if (act.requireOwnerReviewOnHandback) {
       requireHandbackRevalidation = true;
@@ -298,6 +344,8 @@ export function evaluatePolicyGate(
       startingTier: null,
       allowedDirectives: ['refusal_upheld', 'terminate_task'],
       maxSpendCents: 0,
+      hqMaxSpendCents: 0,
+      specialistMaxSpendCents: 0,
       allowHqScreenAction: false,
       allowHqBlindFill: false,
       allowUnmanagedRemoteLinkForSpecialist: false,
@@ -316,7 +364,12 @@ export function evaluatePolicyGate(
   if (!allowedTiers.includes('hq_agent')) {
     allowHqScreenAction = false;
     allowHqBlindFill = false;
+    hqMaxSpendCents = 0;
   }
+
+  const maxSpendCents = allowedTiers.includes('specialist')
+    ? specialistMaxSpendCents
+    : 0;
 
   const allowUnmanagedRemoteLinkForSpecialist =
     input.remote_session?.mode === 'external_link' ? settings.allowUnmanagedLinksForVa : true;
@@ -340,6 +393,8 @@ export function evaluatePolicyGate(
     startingTier: allowedTiers[0] ?? 'owner',
     allowedDirectives,
     maxSpendCents,
+    hqMaxSpendCents,
+    specialistMaxSpendCents,
     allowHqScreenAction,
     allowHqBlindFill,
     allowUnmanagedRemoteLinkForSpecialist,
@@ -383,11 +438,22 @@ export function checkMonotonicConfinement(
       reason: `Directive "${candidate.directiveType}" is barred by PolicyEnvelope.`,
     };
   }
-  if (candidate.tier !== 'owner' && candidate.committedSpendCents > envelope.maxSpendCents) {
-    return {
-      permitted: false,
-      reason: `Reported spend (${candidate.committedSpendCents}c) exceeds maxSpendCents (${envelope.maxSpendCents}c).`,
-    };
+  if (candidate.tier === 'hq_agent') {
+    const cap = envelope.hqMaxSpendCents ?? 0;
+    if (candidate.committedSpendCents > cap) {
+      return {
+        permitted: false,
+        reason: `HQ committed spend (${candidate.committedSpendCents}c) exceeds hqMaxSpendCents (${cap}c).`,
+      };
+    }
+  } else if (candidate.tier === 'specialist') {
+    const cap = envelope.specialistMaxSpendCents ?? envelope.maxSpendCents;
+    if (candidate.committedSpendCents > cap) {
+      return {
+        permitted: false,
+        reason: `Specialist reported spend (${candidate.committedSpendCents}c) exceeds specialistMaxSpendCents (${cap}c).`,
+      };
+    }
   }
   return { permitted: true };
 }

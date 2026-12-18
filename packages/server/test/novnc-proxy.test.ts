@@ -120,4 +120,71 @@ describe('Seam S4: ManagedNoVncProxy (Single-Use Token, SSRF Block, Blind-Fill R
     expect(await closePromise).toBe(4001);
     expect(proxy.activeSessionCount('tenant-1')).toBe(0);
   });
+
+  it('blocks octal/prefix/IPv6-mapped SSRF targets, malformed upgrade URLs, missing Origin, and non-RFB TCP upstreams', async () => {
+    const allowlist = ['127.0.0.1', '::1', '100.64.0.0/10', '127.0.0.0/8'];
+    expect(isAllowedRfbTarget('0100.0100.1.1', allowlist)).toBe(false);
+    expect(isAllowedRfbTarget('127.evil.com', allowlist)).toBe(false);
+    expect(isAllowedRfbTarget('::ffff:169.254.169.254', allowlist)).toBe(false);
+    expect(isAllowedRfbTarget('fe80::1', allowlist)).toBe(false);
+    expect(isAllowedRfbTarget('2130706433', allowlist)).toBe(false);
+
+    // Malformed percent encoding must return 400 cleanly without crashing
+    const badEncodingStatus = await new Promise<number>((resolve) => {
+      const badWs = new WebSocket(`ws://127.0.0.1:${httpPort}/novnc/%ZZ/ws?token=abc`, {
+        headers: { Origin: 'http://localhost:7901' },
+      });
+      badWs.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+      badWs.once('error', () => resolve(400));
+    });
+    expect(badEncodingStatus).toBe(400);
+
+    // Missing Origin header must be rejected with 403 when allowedOrigins is non-empty
+    const mintedForOrigin = proxy.mintAttachToken({
+      tenantId: 'tenant-1',
+      sessionId: 'sess-origin-check',
+      targetHost: '127.0.0.1',
+      targetPort: mockRfbPort,
+      allowedRfbHosts: ['127.0.0.1'],
+    });
+    const missingOriginStatus = await new Promise<number>((resolve) => {
+      const noOriginWs = new WebSocket(
+        `ws://127.0.0.1:${httpPort}/novnc/sess-origin-check/ws?token=${encodeURIComponent(mintedForOrigin.attachToken)}`,
+      );
+      noOriginWs.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+    });
+    expect(missingOriginStatus).toBe(403);
+
+    // Non-RFB upstream (e.g. HTTP server) is terminated immediately with close code 4002
+    const fakeHttpUpstream = net.createServer((socket) => {
+      socket.write(Buffer.from('HTTP/1.1 200 OK\r\n\r\n'));
+    });
+    let fakeHttpPort = 0;
+    await new Promise<void>((resolve) => {
+      fakeHttpUpstream.listen(0, '127.0.0.1', () => {
+        fakeHttpPort = (fakeHttpUpstream.address() as net.AddressInfo).port;
+        resolve();
+      });
+    });
+
+    try {
+      const mintedBadProto = proxy.mintAttachToken({
+        tenantId: 'tenant-1',
+        sessionId: 'sess-http-tunnel',
+        targetHost: '127.0.0.1',
+        targetPort: fakeHttpPort,
+        allowedRfbHosts: ['127.0.0.1'],
+      });
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${httpPort}/novnc/sess-http-tunnel/ws?token=${encodeURIComponent(mintedBadProto.attachToken)}`,
+        { headers: { Origin: 'http://localhost:7901' } },
+      );
+      const closeCode = await new Promise<number>((resolve) => {
+        ws.once('close', (code) => resolve(code));
+      });
+      expect(closeCode).toBe(4002);
+    } finally {
+      await new Promise<void>((resolve) => fakeHttpUpstream.close(() => resolve()));
+    }
+  });
 });

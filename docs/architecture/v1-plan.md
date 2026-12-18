@@ -1,6 +1,6 @@
 # True Autonomy — v1 Technical Architecture Plan
 
-**Status:** Proposed for review (pre-code)
+**Status:** Historical pre-implementation design blueprint (see `packages/` and `docs/integrations/` for the live v0.1 implementation and exact route contracts)
 **Target Repo:** `https://github.com/konradschrein-star/true-autonomy-setup` (standalone monorepo; zero coupling to external workspaces)
 **Domain Vocabulary:** All capitalized domain terms follow [`GLOSSARY.md`](../../GLOSSARY.md). Architectural module terms (**Module**, **Interface**, **Implementation**, **Depth**, **Seam**, **Adapter**, **Leverage**, **Locality**) follow the deep-module design discipline.
 **Prior-Art Grounding:** Informed by [`docs/research/prior-art.md`](../research/prior-art.md) and locked by [`docs/adr/0001`–`0005`](../adr/).
