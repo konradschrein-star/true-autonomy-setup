@@ -20,15 +20,16 @@ function loadEnvFile(filePath) {
   return vars;
 }
 
-const sharedEnv = loadEnvFile(path.resolve(__dirname, '../../.env'));
+const repoRoot = path.resolve(__dirname, '../..');
+const sharedEnv = loadEnvFile(path.join(repoRoot, '.env'));
 
 module.exports = {
   apps: [
     {
       name: 'true-autonomy-server',
-      cwd: '/opt/true-autonomy/packages/server',
-      script: 'pnpm',
-      args: 'start',
+      cwd: path.join(repoRoot, 'packages/server'),
+      script: path.join(repoRoot, 'packages/server/node_modules/.bin/tsx'),
+      args: 'src/index.ts',
       env: {
         ...sharedEnv,
         NODE_ENV: 'production',
@@ -40,9 +41,9 @@ module.exports = {
     },
     {
       name: 'true-autonomy-web',
-      cwd: '/opt/true-autonomy/packages/web',
-      script: 'pnpm',
-      args: 'start',
+      cwd: path.join(repoRoot, 'packages/web'),
+      script: path.join(repoRoot, 'packages/web/node_modules/.bin/next'),
+      args: 'start -H 127.0.0.1 -p 7941',
       env: {
         ...sharedEnv,
         NODE_ENV: 'production',
