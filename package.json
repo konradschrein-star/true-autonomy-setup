@@ -1,0 +1,19 @@
+{
+  "name": "true-autonomy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.29.3",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev:server": "pnpm --filter @true-autonomy/server dev",
+    "dev:web": "pnpm --filter @true-autonomy/web dev",
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "db:generate": "pnpm --filter @true-autonomy/core db:generate",
+    "db:migrate": "pnpm --filter @true-autonomy/core db:migrate"
+  }
+}
