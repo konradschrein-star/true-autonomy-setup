@@ -47,6 +47,11 @@ services:
       ENABLE_JOB_WORKERS: ${ENABLE_JOB_WORKERS:-true}
     ports:
       - "127.0.0.1:7940:7940"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:7940/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     command: ["pnpm", "--filter", "@true-autonomy/server", "start"]
 
   web:
@@ -57,13 +62,19 @@ services:
     container_name: true-autonomy-web
     restart: unless-stopped
     depends_on:
-      - server
+      server:
+        condition: service_healthy
     environment:
       NODE_ENV: production
       NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:7940}
       API_INTERNAL_URL: http://server:7940
     ports:
       - "127.0.0.1:7941:7941"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:7941/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
     command: ["pnpm", "--filter", "@true-autonomy/web", "exec", "next", "start", "-H", "0.0.0.0", "-p", "7941"]
 
 volumes:

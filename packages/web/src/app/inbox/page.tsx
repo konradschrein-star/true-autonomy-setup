@@ -1,23 +1,55 @@
 'use client';
 
+import clsx from 'clsx';
 import {
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   Clock,
   Copy,
   ExternalLink,
   FlaskConical,
+  History,
+  Inbox as InboxIcon,
   KeyRound,
+  Maximize2,
+  Minimize2,
   Monitor,
   RefreshCw,
+  Search,
   ShieldAlert,
   UserPlus,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
-import { Badge, Button, Field, Panel, Select, TextArea } from '@/components/ui';
-import { ApiError, apiRequest, formatCents } from '@/lib/api';
+import { useToast } from '@/components/toast';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Field,
+  Input,
+  Modal,
+  Panel,
+  Select,
+  Skeleton,
+  Switch,
+  TextArea,
+} from '@/components/ui';
+import { ApiError, apiRequest } from '@/lib/api';
+import {
+  dollarsInputToCents,
+  formatCentsUsd,
+  formatCountdown,
+  formatDirectiveLabel,
+  formatKindLabel,
+  formatRelativeTime,
+  formatRemoteModeLabel,
+  formatStatusLabel,
+  formatTierLabel,
+  formatTrustTierLabel,
+} from '@/lib/format';
 
 interface EscalationItem {
   id: string;
@@ -54,6 +86,15 @@ interface EscalationItem {
   createdAt: string;
 }
 
+interface TimelineEvent {
+  seq: number;
+  eventType: string;
+  actorKind: string;
+  actorId: string | null;
+  payloadJson: Record<string, unknown>;
+  createdAt: string;
+}
+
 const ACTIVE_STATUSES = new Set([
   'open',
   'triaging',
@@ -62,6 +103,19 @@ const ACTIVE_STATUSES = new Set([
   'awaiting_owner',
   'awaiting_handback_review',
 ]);
+
+const URGENCY_RANK: Record<string, number> = {
+  critical: 3,
+  high: 2,
+  normal: 1,
+};
+
+const QUICK_REPLIES = [
+  'CAPTCHA solved. Continue with the remaining steps.',
+  'Signed in to the requested account. Resume your workflow.',
+  'Approved within budget. Proceed cleanly.',
+  'Stop here and roll back any pending changes.',
+];
 
 function urgencyTone(u: string): 'neutral' | 'warn' | 'bad' {
   if (u === 'critical') return 'bad';
@@ -77,22 +131,17 @@ function statusTone(s: string): 'neutral' | 'accent' | 'good' | 'warn' | 'bad' {
   return 'neutral';
 }
 
-function formatCountdown(iso: string, nowMs: number): string {
-  const diffSec = Math.floor((new Date(iso).getTime() - nowMs) / 1000);
-  if (diffSec <= 0) return 'expired';
-  const mins = Math.floor(diffSec / 60);
-  const secs = diffSec % 60;
-  if (mins >= 60) {
-    const hrs = Math.floor(mins / 60);
-    return `${hrs}h ${mins % 60}m`;
-  }
-  return `${mins}m ${String(secs).padStart(2, '0')}s`;
-}
-
 export default function InboxPage() {
+  const toast = useToast();
+
   const [items, setItems] = useState<EscalationItem[]>([]);
+  const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'active' | 'owner' | 'specialist' | 'refusals' | 'all'>('active');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'urgency' | 'oldest' | 'newest'>('urgency');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileShowDetail, setMobileShowDetail] = useState(false);
+
   const [message, setMessage] = useState('');
   const [chosenOption, setChosenOption] = useState<string>('');
   const [attachInfo, setAttachInfo] = useState<{
@@ -101,23 +150,44 @@ export default function InboxPage() {
     embedUrl?: string;
     externalUrl?: string;
   } | null>(null);
+  const [fullscreenScreen, setFullscreenScreen] = useState(false);
   const [portalLink, setPortalLink] = useState<string | null>(null);
+  const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
+
   const [vaultItems, setVaultItems] = useState<{ id: string; label: string; domain: string }[]>([]);
   const [selectedVaultId, setSelectedVaultId] = useState('');
   const [specialists, setSpecialists] = useState<
     { id: string; displayName: string; trustTier: string }[]
   >([]);
   const [selectedSpecialistId, setSelectedSpecialistId] = useState('');
+
+  // Custom Dry-Run Simulator Modal state
+  const [simOpen, setSimOpen] = useState(false);
+  const [simKind, setSimKind] = useState<
+    'approval' | 'blocker' | 'human_task' | 'login_required' | 'refusal' | 'clarification'
+  >('login_required');
+  const [simUrgency, setSimUrgency] = useState<'normal' | 'high' | 'critical'>('high');
+  const [simSummary, setSimSummary] = useState(
+    'Test Google Sign-In handoff from cockpit simulator',
+  );
+  const [simSpendDollars, setSimSpendDollars] = useState('0.00');
+  const [simIrreversible, setSimIrreversible] = useState(false);
+  const [simIncludeSession, setSimIncludeSession] = useState(true);
+
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ text: string; tone: 'good' | 'bad' } | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const deepLinkHandled = useRef(false);
 
   useEffect(() => {
-    const idParam = new URLSearchParams(window.location.search).get('id');
+    const params = new URLSearchParams(window.location.search);
+    const idParam = params.get('id');
     if (idParam) {
       setSelectedId(idParam);
+      setMobileShowDetail(true);
+    }
+    if (params.get('simulate') === '1') {
+      setSimOpen(true);
     }
   }, []);
 
@@ -134,7 +204,6 @@ export default function InboxPage() {
       setItems(escData.escalations);
       setPollError(null);
 
-      // Honor ?id=<escalationId> deep link from Telegram / Bark alerts
       if (!deepLinkHandled.current) {
         const idParam = new URLSearchParams(window.location.search).get('id');
         if (idParam) {
@@ -152,7 +221,9 @@ export default function InboxPage() {
       setSelectedId((prev) => prev ?? escData.escalations[0]?.id ?? null);
       const vItems = settingsData.vaultItems ?? settingsData.builtInVaultItems ?? [];
       setVaultItems(vItems);
-      setSelectedVaultId((prev) => (prev && vItems.some((v) => v.id === prev) ? prev : vItems[0]?.id || ''));
+      setSelectedVaultId((prev) =>
+        prev && vItems.some((v) => v.id === prev) ? prev : vItems[0]?.id || '',
+      );
       const specList = settingsData.specialists ?? [];
       setSpecialists(specList);
       setSelectedSpecialistId((prev) =>
@@ -161,12 +232,14 @@ export default function InboxPage() {
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return;
       setPollError(err instanceof Error ? err.message : 'Unable to refresh inbox');
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadEscalations();
-    const pollTimer = setInterval(() => void loadEscalations(), 5000);
+    const pollTimer = setInterval(() => void loadEscalations(), 12000);
     const tickTimer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => {
       clearInterval(pollTimer);
@@ -174,23 +247,89 @@ export default function InboxPage() {
     };
   }, [loadEscalations]);
 
-  const filtered = items.filter((item) => {
-    if (filter === 'active') return ACTIVE_STATUSES.has(item.status);
-    if (filter === 'owner') return item.status === 'awaiting_owner';
-    if (filter === 'specialist') return item.status === 'awaiting_specialist';
-    if (filter === 'refusals') return item.kind === 'refusal';
-    return true;
-  });
+  const counts = useMemo(
+    () => ({
+      active: items.filter((i) => ACTIVE_STATUSES.has(i.status)).length,
+      owner: items.filter((i) => i.status === 'awaiting_owner').length,
+      specialist: items.filter((i) => i.status === 'awaiting_specialist').length,
+      refusals: items.filter((i) => i.kind === 'refusal').length,
+      all: items.length,
+    }),
+    [items],
+  );
+
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const base = items.filter((item) => {
+      if (filter === 'active' && !ACTIVE_STATUSES.has(item.status)) return false;
+      if (filter === 'owner' && item.status !== 'awaiting_owner') return false;
+      if (filter === 'specialist' && item.status !== 'awaiting_specialist') return false;
+      if (filter === 'refusals' && item.kind !== 'refusal') return false;
+      if (!q) return true;
+      const hay = `${item.summary} ${item.kind} ${item.status} ${item.targetDomain ?? ''} ${item.contextJson?.details ?? ''} ${item.id}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    return [...base].sort((a, b) => {
+      if (sortBy === 'oldest') {
+        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      }
+      if (sortBy === 'newest') {
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      }
+      const urgDiff = (URGENCY_RANK[b.urgency] ?? 0) - (URGENCY_RANK[a.urgency] ?? 0);
+      if (urgDiff !== 0) return urgDiff;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }, [filter, items, searchQuery, sortBy]);
 
   const selected = filtered.find((i) => i.id === selectedId) ?? filtered[0] ?? null;
 
+  // Load timeline for selected escalation
+  const loadTimeline = useCallback(async (escalationId: string) => {
+    try {
+      const res = await apiRequest<{ events: TimelineEvent[] }>(
+        `/v1/cockpit/escalations/${escalationId}/timeline`,
+      );
+      setTimeline(res.events);
+    } catch {
+      setTimeline([]);
+    }
+  }, []);
+
   useEffect(() => {
     setAttachInfo(null);
+    setFullscreenScreen(false);
     setPortalLink(null);
     setMessage('');
     setChosenOption('');
-    setFeedback(null);
-  }, [selected?.id]);
+    if (selected?.id) {
+      void loadTimeline(selected.id);
+    } else {
+      setTimeline([]);
+    }
+  }, [selected?.id, loadTimeline]);
+
+  // Keyboard navigation (`j` / `k`) when not typing
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || simOpen) return;
+      if (filtered.length === 0) return;
+      const idx = filtered.findIndex((i) => i.id === selected?.id);
+      if (e.key === 'j') {
+        e.preventDefault();
+        const next = filtered[Math.min(filtered.length - 1, idx + 1)];
+        if (next) setSelectedId(next.id);
+      } else if (e.key === 'k') {
+        e.preventDefault();
+        const prev = filtered[Math.max(0, idx - 1)];
+        if (prev) setSelectedId(prev.id);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [filtered, selected?.id, simOpen]);
 
   async function resolve(
     directiveType:
@@ -203,7 +342,6 @@ export default function InboxPage() {
   ) {
     if (!selected) return;
     setBusy(true);
-    setFeedback(null);
     try {
       await apiRequest(`/v1/cockpit/escalations/${selected.id}/resolve`, {
         method: 'POST',
@@ -216,11 +354,13 @@ export default function InboxPage() {
       setMessage('');
       setChosenOption('');
       setAttachInfo(null);
+      setFullscreenScreen(false);
       setPortalLink(null);
-      setFeedback({ text: `Issued directive: ${directiveType}`, tone: 'good' });
+      toast.success(`Directive sent: ${formatDirectiveLabel(directiveType)}`);
       await loadEscalations();
+      await loadTimeline(selected.id);
     } catch (err) {
-      setFeedback({ text: err instanceof Error ? err.message : 'Failed to resolve', tone: 'bad' });
+      toast.error('Failed to send directive', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -229,7 +369,6 @@ export default function InboxPage() {
   async function attachRemote() {
     if (!selected) return;
     setBusy(true);
-    setFeedback(null);
     try {
       const info = await apiRequest<{
         mode: string;
@@ -238,8 +377,9 @@ export default function InboxPage() {
         externalUrl?: string;
       }>(`/v1/cockpit/escalations/${selected.id}/attach`, { method: 'POST' });
       setAttachInfo(info);
+      toast.info('Connected to live remote session.');
     } catch (err) {
-      setFeedback({ text: err instanceof Error ? err.message : 'Unable to attach session', tone: 'bad' });
+      toast.error('Unable to attach session', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -248,7 +388,6 @@ export default function InboxPage() {
   async function mintPortalLink() {
     if (!selected) return;
     setBusy(true);
-    setFeedback(null);
     try {
       const res = await apiRequest<{ portalUrl: string }>(
         `/v1/cockpit/escalations/${selected.id}/portal-link`,
@@ -264,17 +403,12 @@ export default function InboxPage() {
       } catch {
         copied = false;
       }
-      setFeedback({
-        text: copied
-          ? 'Copied single-use Specialist Portal link to clipboard.'
-          : 'Generated Specialist Portal link below (copy manually).',
-        tone: 'good',
-      });
+      toast.success(
+        copied ? 'Copied specialist portal link' : 'Generated specialist portal link',
+        copied ? 'Single-use link is ready to share.' : 'Copy the URL shown in the detail panel.',
+      );
     } catch (err) {
-      setFeedback({
-        text: err instanceof Error ? err.message : 'Unable to generate portal link',
-        tone: 'bad',
-      });
+      toast.error('Unable to generate portal link', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -283,7 +417,6 @@ export default function InboxPage() {
   async function ownerBlindFill(field: 'username' | 'password' | 'totp' | 'email_otp') {
     if (!selected) return;
     setBusy(true);
-    setFeedback(null);
     try {
       await apiRequest(`/v1/cockpit/escalations/${selected.id}/blind-fill`, {
         method: 'POST',
@@ -292,12 +425,10 @@ export default function InboxPage() {
           field,
         }),
       });
-      setFeedback({
-        text: `Injected ${field} server-side into active noVNC session.`,
-        tone: 'good',
-      });
+      toast.success(`Injected ${field.replace('_', ' ')} into live screen.`);
+      await loadTimeline(selected.id);
     } catch (err) {
-      setFeedback({ text: err instanceof Error ? err.message : 'Blind-Fill failed', tone: 'bad' });
+      toast.error('Blind-Fill failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -306,7 +437,6 @@ export default function InboxPage() {
   async function assignToSpecialist() {
     if (!selected || !selectedSpecialistId) return;
     setBusy(true);
-    setFeedback(null);
     try {
       const res = await apiRequest<{
         specialist: { displayName: string };
@@ -316,93 +446,120 @@ export default function InboxPage() {
         body: JSON.stringify({ specialistId: selectedSpecialistId }),
       });
       if (res.portalUrl) setPortalLink(res.portalUrl);
-      setFeedback({
-        text: `Dispatched to ${res.specialist.displayName}.`,
-        tone: 'good',
-      });
+      toast.success(`Dispatched to ${res.specialist.displayName}`);
       await loadEscalations();
+      await loadTimeline(selected.id);
     } catch (err) {
-      setFeedback({
-        text: err instanceof Error ? err.message : 'Unable to assign specialist',
-        tone: 'bad',
-      });
+      toast.error('Unable to assign specialist', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
   }
 
-  async function simulateEscalation() {
+  async function submitCustomSimulation(e: FormEvent) {
+    e.preventDefault();
     setBusy(true);
-    setFeedback(null);
     try {
       const res = await apiRequest<{ escalationId: string; portalUrl: string | null }>(
         '/v1/cockpit/simulate',
         {
           method: 'POST',
           body: JSON.stringify({
-            kind: 'login_required',
-            urgency: 'high',
-            summary: 'Test Google Sign-In handoff from cockpit simulator',
-            includeMockSession: true,
+            kind: simKind,
+            urgency: simUrgency,
+            summary: simSummary.trim() || 'Simulated escalation from cockpit',
+            spendEstimateCents: dollarsInputToCents(simSpendDollars),
+            irreversible: simIrreversible,
+            includeMockSession: simIncludeSession,
           }),
         },
       );
+      setSimOpen(false);
+      setFilter('active');
       setSelectedId(res.escalationId);
+      setMobileShowDetail(true);
       setPortalLink(res.portalUrl);
-      setFeedback({
-        text: 'Created simulated escalation and dispatched configured channels.',
-        tone: 'good',
-      });
+      toast.success(
+        'Simulation dispatched',
+        'Policy Gate evaluated and configured alert channels notified.',
+      );
       await loadEscalations();
     } catch (err) {
-      setFeedback({ text: err instanceof Error ? err.message : 'Simulation failed', tone: 'bad' });
+      toast.error('Simulation failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <CockpitShell onKillSwitchChanged={loadEscalations}>
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-        <div>
-          <h1 className="text-lg font-semibold tracking-[-0.02em]">Escalation inbox</h1>
-          <p className="text-xs text-[var(--tx2)]">
-            Review agent blockers, login handoffs, spend approvals, and recorded agent refusals
-          </p>
-        </div>
+    <CockpitShell
+      title="Escalation inbox"
+      subtitle="Live agent blockers, login handoffs, spend approvals, and recorded refusals (j/k to navigate)"
+      onKillSwitchChanged={() => void loadEscalations()}
+      onLiveEvent={() => {
+        void loadEscalations();
+        if (selected?.id) void loadTimeline(selected.id);
+      }}
+      headerActions={
         <div className="flex items-center gap-2">
-          <div className="inline-flex rounded-md border border-[var(--ln)] bg-[var(--s1)] p-0.5 flex-wrap">
-            {(
-              [
-                ['active', 'Needs action'],
-                ['owner', 'Needs owner'],
-                ['specialist', 'With VA'],
-                ['refusals', 'Refusals'],
-                ['all', 'All'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setFilter(key)}
-                className={`px-2.5 h-7 rounded text-xs font-medium cursor-pointer ${
-                  filter === key
-                    ? 'bg-[var(--s2)] text-[var(--tx)] border border-[var(--ln2)]'
-                    : 'text-[var(--tx2)] hover:text-[var(--tx)]'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <Button size="sm" variant="secondary" onClick={simulateEscalation} disabled={busy}>
+          <Button size="sm" variant="secondary" onClick={() => setSimOpen(true)} disabled={busy}>
             <FlaskConical className="h-3.5 w-3.5" />
-            Simulate escalation
+            <span className="hidden sm:inline">Simulate</span>
           </Button>
-          <Button size="sm" onClick={() => void loadEscalations()}>
+          <Button size="sm" variant="ghost" onClick={() => void loadEscalations()} aria-label="Refresh inbox">
             <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
           </Button>
+        </div>
+      }
+    >
+      {/* Queue Controls: Filter Tabs + Search + Sort */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="inline-flex rounded-lg border border-[var(--ln)] bg-[var(--s1)] p-1 flex-wrap gap-0.5">
+          {(
+            [
+              ['active', 'Needs action', counts.active],
+              ['owner', 'Needs owner', counts.owner],
+              ['specialist', 'With specialist', counts.specialist],
+              ['refusals', 'Refusals', counts.refusals],
+              ['all', 'All', counts.all],
+            ] as const
+          ).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilter(key)}
+              className={clsx(
+                'inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium cursor-pointer transition-colors',
+                filter === key
+                  ? 'bg-[var(--s2)] text-[var(--tx)] border border-[var(--ln2)]'
+                  : 'text-[var(--tx2)] hover:text-[var(--tx)] border border-transparent',
+              )}
+            >
+              <span>{label}</span>
+              <span className="text-[10px] tabular-nums text-[var(--tx3)]">{count}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2 flex-1 sm:flex-initial justify-end">
+          <div className="relative flex-1 sm:w-56">
+            <Search className="h-3.5 w-3.5 text-[var(--tx3)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search summary, domain..."
+              className="h-8 pl-8 text-xs"
+            />
+          </div>
+          <Select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'urgency' | 'oldest' | 'newest')}
+            className="h-8 w-36 text-xs"
+          >
+            <option value="urgency">Urgency first</option>
+            <option value="oldest">Oldest waiting</option>
+            <option value="newest">Newest first</option>
+          </Select>
         </div>
       </div>
 
@@ -413,11 +570,31 @@ export default function InboxPage() {
       ) : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Panel className="lg:col-span-5 divide-y divide-[var(--ln)] overflow-hidden">
-          {filtered.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[var(--tx3)]">
-              No escalations in this queue. Connected agents will appear here when they request help.
+        {/* Queue List */}
+        <Panel
+          className={clsx(
+            'lg:col-span-5 divide-y divide-[var(--ln)] overflow-hidden self-start',
+            mobileShowDetail && selected ? 'hidden lg:block' : 'block',
+          )}
+        >
+          {loading ? (
+            <div className="p-4 flex flex-col gap-3">
+              <Skeleton className="h-20" />
+              <Skeleton className="h-20" />
+              <Skeleton className="h-20" />
             </div>
+          ) : filtered.length === 0 ? (
+            <EmptyState
+              icon={<InboxIcon className="h-5 w-5" />}
+              title="Queue is clear"
+              description="No escalations match this filter. Connected agents will appear here automatically when they call contact_owner."
+              action={
+                <Button size="sm" variant="secondary" onClick={() => setSimOpen(true)}>
+                  <FlaskConical className="h-3.5 w-3.5" />
+                  Run dry-run simulation
+                </Button>
+              }
+            />
           ) : (
             filtered.map((item) => {
               const isSelected = selected?.id === item.id;
@@ -427,31 +604,35 @@ export default function InboxPage() {
                   type="button"
                   onClick={() => {
                     setSelectedId(item.id);
-                    setAttachInfo(null);
-                    setFeedback(null);
+                    setMobileShowDetail(true);
                   }}
-                  className={`w-full text-left p-3.5 transition-colors cursor-pointer ${
-                    isSelected ? 'bg-[var(--s2)]' : 'hover:bg-[var(--s3)]'
-                  }`}
+                  className={clsx(
+                    'w-full text-left p-3.5 transition-colors cursor-pointer border-l-2',
+                    isSelected
+                      ? 'bg-[var(--s2)] border-l-[var(--ac)]'
+                      : 'border-l-transparent hover:bg-[var(--s3)]',
+                  )}
                 >
                   <div className="flex items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <Badge tone={urgencyTone(item.urgency)}>{item.urgency}</Badge>
-                      <Badge tone={statusTone(item.status)}>{item.status}</Badge>
-                      {item.kind === 'refusal' ? (
-                        <Badge tone="bad">refusal</Badge>
-                      ) : (
-                        <Badge tone="neutral">{item.kind}</Badge>
-                      )}
+                      <Badge tone={statusTone(item.status)}>{formatStatusLabel(item.status)}</Badge>
+                      <Badge tone={item.kind === 'refusal' ? 'bad' : 'neutral'}>
+                        {formatKindLabel(item.kind)}
+                      </Badge>
                     </div>
-                    <span className="text-[11px] text-[var(--tx3)] tabular-nums">
-                      {formatCents(item.requestedSpendCents)}
-                    </span>
+                    {item.requestedSpendCents > 0 ? (
+                      <span className="text-[11px] font-medium text-[var(--tx)] tabular-nums">
+                        {formatCentsUsd(item.requestedSpendCents)}
+                      </span>
+                    ) : null}
                   </div>
-                  <p className="text-sm font-medium text-[var(--tx)] line-clamp-2">{item.summary}</p>
-                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-[var(--tx3)] tabular-nums">
-                    <span>Tier: {item.assignedTier}</span>
-                    <span>{new Date(item.createdAt).toLocaleTimeString()}</span>
+                  <p className="text-sm font-medium text-[var(--tx)] line-clamp-2 leading-snug">
+                    {item.summary}
+                  </p>
+                  <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--tx3)] tabular-nums">
+                    <span className="truncate">{formatTierLabel(item.assignedTier)}</span>
+                    <span className="shrink-0">{formatRelativeTime(item.createdAt, nowMs)}</span>
                   </div>
                 </button>
               );
@@ -459,30 +640,53 @@ export default function InboxPage() {
           )}
         </Panel>
 
-        <Panel className="lg:col-span-7 p-5">
+        {/* Detail Pane */}
+        <Panel
+          className={clsx(
+            'lg:col-span-7 p-5 self-start',
+            !mobileShowDetail && selected ? 'hidden lg:block' : 'block',
+          )}
+        >
           {!selected ? (
-            <div className="py-16 text-center text-xs text-[var(--tx3)]">
-              Select an escalation from the left queue to inspect its Policy Envelope and respond.
-            </div>
+            <EmptyState
+              icon={<InboxIcon className="h-5 w-5" />}
+              title="Select an escalation"
+              description="Choose an item from the queue to inspect its deterministic Policy Envelope, remote session, timeline, and issue a directive."
+            />
           ) : (
             <div className="flex flex-col gap-4">
-              <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-[var(--ln)]">
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap mb-1">
+              <div className="lg:hidden">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setMobileShowDetail(false)}
+                  className="-ml-2"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Back to queue
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[var(--ln)]">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
                     <Badge tone={urgencyTone(selected.urgency)}>{selected.urgency}</Badge>
-                    <Badge tone={statusTone(selected.status)}>{selected.status}</Badge>
-                    <Badge tone="neutral">Tier: {selected.assignedTier}</Badge>
-                    {selected.irreversible ? <Badge tone="bad">irreversible</Badge> : null}
+                    <Badge tone={statusTone(selected.status)}>
+                      {formatStatusLabel(selected.status)}
+                    </Badge>
+                    <Badge tone="neutral">{formatKindLabel(selected.kind)}</Badge>
+                    <Badge tone="neutral">{formatTierLabel(selected.assignedTier)}</Badge>
+                    {selected.irreversible ? <Badge tone="bad">Irreversible</Badge> : null}
                   </div>
-                  <h2 className="text-base font-semibold">{selected.summary}</h2>
+                  <h2 className="text-base font-semibold leading-snug">{selected.summary}</h2>
                 </div>
-                <div className="text-right text-xs text-[var(--tx2)] tabular-nums">
-                  <div>Spend estimate: {formatCents(selected.requestedSpendCents)}</div>
+                <div className="text-right text-xs text-[var(--tx2)] tabular-nums shrink-0">
+                  <div>Spend: {formatCentsUsd(selected.requestedSpendCents)}</div>
                   <div className="text-[11px] text-[var(--tx3)] flex items-center justify-end gap-1 mt-0.5">
                     <Clock className="h-3 w-3" />
                     {ACTIVE_STATUSES.has(selected.status)
                       ? `TTL ${formatCountdown(selected.expiresAt, nowMs)}`
-                      : `Expired ${new Date(selected.expiresAt).toLocaleTimeString()}`}
+                      : `Closed ${formatRelativeTime(selected.createdAt, nowMs)}`}
                   </div>
                 </div>
               </div>
@@ -498,7 +702,7 @@ export default function InboxPage() {
               ) : null}
 
               {selected.contextJson?.details ? (
-                <div className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs text-[var(--tx2)] whitespace-pre-wrap">
+                <div className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs text-[var(--tx2)] whitespace-pre-wrap leading-relaxed">
                   {selected.contextJson.details}
                 </div>
               ) : null}
@@ -512,11 +716,12 @@ export default function InboxPage() {
                         key={opt.id}
                         type="button"
                         onClick={() => setChosenOption(opt.id)}
-                        className={`p-2.5 rounded-md border text-left text-xs cursor-pointer ${
+                        className={clsx(
+                          'p-2.5 rounded-md border text-left text-xs cursor-pointer transition-colors',
                           chosenOption === opt.id
                             ? 'border-[var(--ac)] bg-[var(--s2)]'
-                            : 'border-[var(--ln)] bg-[var(--bg)] hover:bg-[var(--s2)]'
-                        }`}
+                            : 'border-[var(--ln)] bg-[var(--bg)] hover:bg-[var(--s2)]',
+                        )}
                       >
                         <div className="font-medium text-[var(--tx)]">{opt.label}</div>
                         {opt.description ? (
@@ -533,7 +738,7 @@ export default function InboxPage() {
                   <div className="text-xs">
                     <div className="font-medium flex items-center gap-1.5">
                       <Monitor className="h-3.5 w-3.5 text-[var(--ac)]" />
-                      Remote session attached ({selected.remoteSession.mode})
+                      {formatRemoteModeLabel(selected.remoteSession.mode)}
                     </div>
                     <div className="text-[var(--tx3)] tabular-nums mt-0.5">
                       Status: {selected.remoteSession.status}
@@ -543,11 +748,11 @@ export default function InboxPage() {
                   <div className="flex items-center gap-2">
                     <Button size="sm" variant="secondary" onClick={mintPortalLink} disabled={busy}>
                       <Copy className="h-3.5 w-3.5" />
-                      Copy VA portal link
+                      Copy VA link
                     </Button>
                     <Button size="sm" variant="primary" onClick={attachRemote} disabled={busy}>
                       <ExternalLink className="h-3.5 w-3.5" />
-                      Open live screen
+                      Open screen
                     </Button>
                   </div>
                 </div>
@@ -568,7 +773,12 @@ export default function InboxPage() {
               ) : null}
 
               {attachInfo ? (
-                <div className="rounded-md border border-[var(--ac)] bg-[var(--bg)] overflow-hidden">
+                <div
+                  className={clsx(
+                    'rounded-md border border-[var(--ac)] bg-[var(--bg)] overflow-hidden',
+                    fullscreenScreen && 'fixed inset-4 z-50 flex flex-col shadow-2xl',
+                  )}
+                >
                   {attachInfo.externalUrl ? (
                     <div className="p-3 text-xs font-mono break-all">
                       <a
@@ -581,12 +791,38 @@ export default function InboxPage() {
                       </a>
                     </div>
                   ) : attachInfo.embedUrl ? (
-                    <div className="flex flex-col">
+                    <div className="flex flex-col flex-1 h-full">
+                      <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--ln)] bg-[var(--s1)] text-[11px]">
+                        <span className="font-medium text-[var(--tx2)]">
+                          Live isolated browser stream
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setFullscreenScreen((v) => !v)}
+                          className="h-7 px-2"
+                        >
+                          {fullscreenScreen ? (
+                            <>
+                              <Minimize2 className="h-3.5 w-3.5" />
+                              Exit fullscreen
+                            </>
+                          ) : (
+                            <>
+                              <Maximize2 className="h-3.5 w-3.5" />
+                              Fullscreen
+                            </>
+                          )}
+                        </Button>
+                      </div>
                       <iframe
                         key={attachInfo.embedUrl}
                         src={attachInfo.embedUrl}
                         title="Owner live remote screen"
-                        className="w-full h-[360px] border-0 bg-[var(--bg)]"
+                        className={clsx(
+                          'w-full border-0 bg-[var(--bg)]',
+                          fullscreenScreen ? 'flex-1' : 'h-[360px]',
+                        )}
                         allow="clipboard-write"
                       />
                       <div className="p-2.5 border-t border-[var(--ln)] bg-[var(--s1)] flex flex-wrap items-center gap-2">
@@ -666,7 +902,7 @@ export default function InboxPage() {
                     >
                       {specialists.map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.displayName} ({s.trustTier})
+                          {s.displayName} ({formatTrustTierLabel(s.trustTier)})
                         </option>
                       ))}
                     </Select>
@@ -684,14 +920,37 @@ export default function InboxPage() {
 
               {ACTIVE_STATUSES.has(selected.status) ? (
                 <div className="flex flex-col gap-3 pt-2 border-t border-[var(--ln)]">
+                  <div className="flex flex-wrap gap-1.5">
+                    {QUICK_REPLIES.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setMessage(preset)}
+                        className="rounded-full border border-[var(--ln2)] bg-[var(--bg)] px-2.5 py-1 text-[11px] text-[var(--tx2)] hover:text-[var(--tx)] hover:border-[var(--ac)] transition-colors cursor-pointer"
+                      >
+                        {preset.length > 42 ? `${preset.slice(0, 42)}...` : preset}
+                      </button>
+                    ))}
+                  </div>
+
                   <Field
                     label="Owner directive reply"
-                    hint="Delivered directly to the waiting agent under your configured Owner Display Name."
+                    hint="Delivered directly under your configured Owner Display Name. Press Ctrl+Enter to send."
                   >
                     <TextArea
                       rows={3}
                       value={message}
                       onChange={(e) => setMessage(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !busy) {
+                          e.preventDefault();
+                          if (message.trim()) {
+                            void resolve('resume_with_instructions', message.trim());
+                          } else if (selected.kind !== 'refusal') {
+                            void resolve('approved', 'Approved. Go ahead.');
+                          }
+                        }
+                      }}
                       placeholder="Example: Solved the CAPTCHA and logged in. Continue with the export."
                     />
                   </Field>
@@ -726,10 +985,13 @@ export default function InboxPage() {
                       size="sm"
                       disabled={busy}
                       onClick={() =>
-                        resolve('resume_with_instructions', 'Follow the clarified instructions above.')
+                        resolve(
+                          'resume_with_instructions',
+                          'Follow the clarified instructions above.',
+                        )
                       }
                     >
-                      Clarify and resume
+                      Clarify & resume
                     </Button>
                     <Button
                       variant="danger"
@@ -756,26 +1018,143 @@ export default function InboxPage() {
                 </div>
               ) : (
                 <div className="rounded-md border border-[var(--ln)] bg-[var(--s2)] p-3 text-xs">
-                  <div className="font-medium">Final directive: {selected.directiveType ?? selected.status}</div>
+                  <div className="font-medium">
+                    Final directive:{' '}
+                    {selected.directiveType
+                      ? formatDirectiveLabel(selected.directiveType)
+                      : formatStatusLabel(selected.status)}
+                  </div>
                   {selected.directiveMessage ? (
                     <div className="text-[var(--tx2)] mt-1">{selected.directiveMessage}</div>
                   ) : null}
                 </div>
               )}
 
-              {feedback ? (
-                <div
-                  className={`text-xs ${
-                    feedback.tone === 'bad' ? 'text-[var(--bad)]' : 'text-[var(--good)]'
-                  }`}
-                >
-                  {feedback.text}
+              {/* Escalation Lifecycle Timeline */}
+              {timeline.length > 0 ? (
+                <div className="pt-3 border-t border-[var(--ln)]">
+                  <div className="text-xs font-medium text-[var(--tx2)] mb-2.5 flex items-center gap-1.5">
+                    <History className="h-3.5 w-3.5 text-[var(--ac)]" />
+                    Lifecycle timeline ({timeline.length})
+                  </div>
+                  <ol className="flex flex-col gap-2 border-l border-[var(--ln2)] pl-3.5 ml-1.5">
+                    {timeline.map((ev) => (
+                      <li key={ev.seq} className="relative text-xs">
+                        <span className="h-2 w-2 rounded-full bg-[var(--ac)] absolute -left-[18.5px] top-1.5" />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-medium text-[var(--tx)]">
+                            {ev.eventType}
+                          </span>
+                          <span className="text-[11px] text-[var(--tx3)] tabular-nums">
+                            {new Date(ev.createdAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[var(--tx3)]">
+                          Actor: {ev.actorKind}
+                          {ev.actorId ? ` (${ev.actorId})` : ''}
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
                 </div>
               ) : null}
             </div>
           )}
         </Panel>
       </div>
+
+      {/* Custom Dry-Run Simulator Modal */}
+      <Modal
+        open={simOpen}
+        onClose={() => setSimOpen(false)}
+        title="Dry-run escalation simulator"
+        subtitle="Test your Policy Gate rules, spend ceilings, HQ Supervisor, Telegram/Bark alerts, and Specialist Portal."
+        maxWidth="max-w-lg"
+      >
+        <form onSubmit={submitCustomSimulation} className="flex flex-col gap-3.5">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Request kind">
+              <Select
+                value={simKind}
+                onChange={(e) =>
+                  setSimKind(
+                    e.target.value as
+                      | 'approval'
+                      | 'blocker'
+                      | 'human_task'
+                      | 'login_required'
+                      | 'refusal'
+                      | 'clarification',
+                  )
+                }
+              >
+                <option value="login_required">Login / 2FA</option>
+                <option value="human_task">Human task (CAPTCHA)</option>
+                <option value="approval">Spend / action approval</option>
+                <option value="blocker">General blocker</option>
+                <option value="clarification">Clarification</option>
+                <option value="refusal">Agent safety refusal</option>
+              </Select>
+            </Field>
+            <Field label="Urgency">
+              <Select
+                value={simUrgency}
+                onChange={(e) =>
+                  setSimUrgency(e.target.value as 'normal' | 'high' | 'critical')
+                }
+              >
+                <option value="normal">Normal</option>
+                <option value="high">High</option>
+                <option value="critical">Critical (triggers Bark)</option>
+              </Select>
+            </Field>
+          </div>
+
+          <Field label="Summary">
+            <Input
+              required
+              minLength={5}
+              value={simSummary}
+              onChange={(e) => setSimSummary(e.target.value)}
+            />
+          </Field>
+
+          <Field label="Estimated spend (USD)" hint="Test how your single & 24h spend ceilings route.">
+            <Input
+              type="number"
+              step="0.01"
+              min="0"
+              className="tabular-nums"
+              value={simSpendDollars}
+              onChange={(e) => setSimSpendDollars(e.target.value)}
+            />
+          </Field>
+
+          <Switch
+            checked={simIrreversible}
+            onChange={setSimIrreversible}
+            label="Irreversible action"
+            description="Forces Owner tier regardless of spend ceiling."
+          />
+
+          <Switch
+            checked={simIncludeSession}
+            onChange={setSimIncludeSession}
+            label="Attach mock noVNC browser session"
+            description="Generates a zero-login Specialist Portal link for testing handoff."
+          />
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="ghost" size="sm" onClick={() => setSimOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="sm" disabled={busy}>
+              <FlaskConical className="h-3.5 w-3.5" />
+              {busy ? 'Dispatching...' : 'Dispatch simulation'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
     </CockpitShell>
   );
 }

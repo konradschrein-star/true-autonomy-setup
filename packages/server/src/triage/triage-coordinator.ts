@@ -172,14 +172,41 @@ export class TriageCoordinator {
   notifyResolved(escalation: EscalationRow, ownerDisplayName: string): void {
     this.revokeHqTokensForEscalation(escalation.id);
     this.events.emit(`resolved:${escalation.id}`);
+    this.emitTenantEvent(escalation.tenantId, 'escalation.updated', {
+      escalationId: escalation.id,
+      status: escalation.status,
+      urgency: escalation.urgency,
+    });
     void this.dispatchCallbackWebhook(escalation, ownerDisplayName).catch((err) => {
       console.error('[true-autonomy] Callback webhook schedule failed:', err);
     });
   }
 
-  notifyStateChanged(escalationId: string): void {
+  notifyStateChanged(escalationId: string, tenantId?: string): void {
     this.revokeHqTokensForEscalation(escalationId);
     this.events.emit(`resolved:${escalationId}`);
+    if (tenantId) {
+      this.emitTenantEvent(tenantId, 'escalation.updated', { escalationId });
+    }
+  }
+
+  emitTenantEvent(tenantId: string, type: string, data: Record<string, unknown> = {}): void {
+    this.events.emit(`tenant:${tenantId}`, {
+      type,
+      timestamp: this.now().toISOString(),
+      ...data,
+    });
+  }
+
+  subscribeTenantEvents(
+    tenantId: string,
+    listener: (event: Record<string, unknown>) => void,
+  ): () => void {
+    const channel = `tenant:${tenantId}`;
+    this.events.on(channel, listener);
+    return () => {
+      this.events.off(channel, listener);
+    };
   }
 
   verifyHqRunToken(token: string): ActiveHqRunCapability | null {
@@ -220,6 +247,13 @@ export class TriageCoordinator {
     ownerDisplayName: string;
   }): Promise<void> {
     const { escalation, remoteSession, portalToken, ownerDisplayName } = params;
+    this.emitTenantEvent(escalation.tenantId, 'escalation.created', {
+      escalationId: escalation.id,
+      kind: escalation.kind,
+      urgency: escalation.urgency,
+      status: escalation.status,
+      summary: escalation.summary,
+    });
 
     if (
       escalation.status === 'halted_by_kill_switch' ||
@@ -439,6 +473,11 @@ export class TriageCoordinator {
       escalation.id,
       chosen.id,
     );
+    this.emitTenantEvent(escalation.tenantId, 'escalation.updated', {
+      escalationId: escalation.id,
+      status: assigned.status,
+      assignedTier: 'specialist',
+    });
 
     // Schedule deterministic SLA escalation timer so specialist no-show never deadlocks!
     const slaDeadline = new Date(this.now().getTime() + Math.max(1, chosen.slaMinutes) * 60 * 1000);
@@ -529,6 +568,11 @@ export class TriageCoordinator {
       ownerDisplayName,
       true,
     );
+    this.emitTenantEvent(escalation.tenantId, 'escalation.awaiting_owner', {
+      escalationId: escalation.id,
+      urgency: escalation.urgency,
+      summary: escalation.summary,
+    });
 
     const configs = await this.loadDecryptedChannels(escalation.tenantId);
     for (const ch of configs) {

@@ -1,10 +1,33 @@
 {
   "name": "true-autonomy-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-knowledge stdio MCP bridge exposing the Opaque Owner Facade (contact_owner, check_owner_reply, cancel_owner_request) for True Autonomy.",
   "license": "MIT",
   "private": false,
   "type": "module",
+  "keywords": [
+    "mcp",
+    "ai-agents",
+    "human-in-the-loop",
+    "true-autonomy",
+    "claude-code",
+    "codex",
+    "cursor",
+    "novnc",
+    "bitwarden"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/konradschrein-star/true-autonomy-setup.git",
+    "directory": "packages/mcp-client"
+  },
+  "homepage": "https://github.com/konradschrein-star/true-autonomy-setup#readme",
+  "bugs": {
+    "url": "https://github.com/konradschrein-star/true-autonomy-setup/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "files": [
     "dist"
   ],

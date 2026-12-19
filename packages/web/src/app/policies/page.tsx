@@ -1,8 +1,11 @@
 'use client';
 
 import {
+  Activity,
   Check,
+  Copy,
   CreditCard,
+  FileText,
   KeyRound,
   Mail,
   Moon,
@@ -13,8 +16,27 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
-import { Badge, Button, Field, Input, Panel, Select, TextArea } from '@/components/ui';
+import { useToast } from '@/components/toast';
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Field,
+  Input,
+  Panel,
+  Select,
+  Skeleton,
+  Switch,
+  Tabs,
+  TextArea,
+} from '@/components/ui';
 import { apiRequest } from '@/lib/api';
+import {
+  centsToDollarsInput,
+  dollarsInputToCents,
+  formatKindLabel,
+  formatTierLabel,
+} from '@/lib/format';
 
 interface PolicyRuleItem {
   id: string;
@@ -77,6 +99,8 @@ interface SettingsPayload {
   standingSops: { id: string; slug: string; title: string; bodyMarkdown: string }[];
 }
 
+type PolicyTab = 'guardrails' | 'offhours' | 'vault' | 'rules';
+
 const WEEKDAYS = [
   { id: 0, label: 'Sun' },
   { id: 1, label: 'Mon' },
@@ -87,6 +111,18 @@ const WEEKDAYS = [
   { id: 6, label: 'Sat' },
 ];
 
+const TIMEZONE_PRESETS = [
+  'Europe/Berlin',
+  'Europe/London',
+  'UTC',
+  'America/New_York',
+  'America/Chicago',
+  'America/Los_Angeles',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+];
+
 function splitCsv(raw: string): string[] {
   return raw
     .split(',')
@@ -95,21 +131,32 @@ function splitCsv(raw: string): string[] {
 }
 
 export default function PoliciesPage() {
+  const toast = useToast();
+
+  const [tab, setTab] = useState<PolicyTab>('guardrails');
   const [data, setData] = useState<SettingsPayload | null>(null);
-  const [statusMsg, setStatusMsg] = useState<{ text: string; tone: 'good' | 'bad' } | null>(null);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  // Policy & Off-Hours state
+  // Confirm Delete state
+  const [pendingDelete, setPendingDelete] = useState<{
+    path: string;
+    title: string;
+    successText: string;
+  } | null>(null);
+
+  // Policy & Off-Hours state (USD dollars in UI!)
   const [ownerDisplayName, setOwnerDisplayName] = useState('Owner');
   const [hqEnabled, setHqEnabled] = useState(true);
   const [hqCanActOnScreen, setHqCanActOnScreen] = useState(false);
   const [hqCanBlindFillVault, setHqCanBlindFillVault] = useState(false);
-  const [hqSingleCap, setHqSingleCap] = useState('0');
-  const [hqDailyCap, setHqDailyCap] = useState('0');
-  const [vaSingleCap, setVaSingleCap] = useState('5000');
-  const [vaDailyCap, setVaDailyCap] = useState('20000');
+  const [hqSingleDollars, setHqSingleDollars] = useState('0.00');
+  const [hqDailyDollars, setHqDailyDollars] = useState('0.00');
+  const [vaSingleDollars, setVaSingleDollars] = useState('50.00');
+  const [vaDailyDollars, setVaDailyDollars] = useState('200.00');
   const [allowUnmanagedVa, setAllowUnmanagedVa] = useState(false);
   const [allowedRfbHosts, setAllowedRfbHosts] = useState('');
+
   const [offHoursEnabled, setOffHoursEnabled] = useState(false);
   const [offHoursTz, setOffHoursTz] = useState('Europe/Berlin');
   const [offHoursDays, setOffHoursDays] = useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
@@ -151,6 +198,13 @@ export default function PoliciesPage() {
   const [ruleDomain, setRuleDomain] = useState('');
   const [ruleEffect, setRuleEffect] = useState<'force_owner' | 'force_specialist' | 'deny'>('force_owner');
 
+  useEffect(() => {
+    const qTab = new URLSearchParams(window.location.search).get('tab');
+    if (qTab === 'guardrails' || qTab === 'offhours' || qTab === 'vault' || qTab === 'rules') {
+      setTab(qTab);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     try {
       const res = await apiRequest<SettingsPayload>('/v1/cockpit/settings');
@@ -159,10 +213,10 @@ export default function PoliciesPage() {
       setHqEnabled(res.policy.hqEnabled);
       setHqCanActOnScreen(res.policy.hqCanActOnScreen);
       setHqCanBlindFillVault(res.policy.hqCanBlindFillVault);
-      setHqSingleCap(String(res.policy.hqSingleSpendCapCents));
-      setHqDailyCap(String(res.policy.hqDailySpendCapCents));
-      setVaSingleCap(String(res.policy.vaSingleSpendCapCents));
-      setVaDailyCap(String(res.policy.vaDailySpendCapCents));
+      setHqSingleDollars(centsToDollarsInput(res.policy.hqSingleSpendCapCents));
+      setHqDailyDollars(centsToDollarsInput(res.policy.hqDailySpendCapCents));
+      setVaSingleDollars(centsToDollarsInput(res.policy.vaSingleSpendCapCents));
+      setVaDailyDollars(centsToDollarsInput(res.policy.vaDailySpendCapCents));
       setAllowUnmanagedVa(res.policy.allowUnmanagedLinksForVa);
       setAllowedRfbHosts((res.policy.allowedRfbHosts ?? []).join(', '));
 
@@ -189,12 +243,11 @@ export default function PoliciesPage() {
         setExcludedDomains((res.vaultConfig.excludedDomains ?? []).join(', '));
       }
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Unable to load settings',
-        tone: 'bad',
-      });
+      toast.error('Unable to load settings', err instanceof Error ? err.message : undefined);
+    } finally {
+      setLoading(false);
     }
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
     void load();
@@ -209,7 +262,6 @@ export default function PoliciesPage() {
   async function savePolicy(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setStatusMsg(null);
     try {
       const extraWindows = (data?.tenant.offHoursConfig.windows ?? []).slice(1);
       const activeDays = offHoursDays.length > 0 ? offHoursDays : [0, 1, 2, 3, 4, 5, 6];
@@ -220,10 +272,10 @@ export default function PoliciesPage() {
           hqEnabled,
           hqCanActOnScreen,
           hqCanBlindFillVault,
-          hqSingleSpendCapCents: Math.max(0, Number(hqSingleCap) || 0),
-          hqDailySpendCapCents: Math.max(0, Number(hqDailyCap) || 0),
-          vaSingleSpendCapCents: Math.max(0, Number(vaSingleCap) || 0),
-          vaDailySpendCapCents: Math.max(0, Number(vaDailyCap) || 0),
+          hqSingleSpendCapCents: dollarsInputToCents(hqSingleDollars),
+          hqDailySpendCapCents: dollarsInputToCents(hqDailyDollars),
+          vaSingleSpendCapCents: dollarsInputToCents(vaSingleDollars),
+          vaDailySpendCapCents: dollarsInputToCents(vaDailyDollars),
           allowUnmanagedLinksForVa: allowUnmanagedVa,
           allowedRfbHosts: splitCsv(allowedRfbHosts),
           offHoursConfig: {
@@ -237,13 +289,10 @@ export default function PoliciesPage() {
           },
         }),
       });
-      setStatusMsg({ text: 'Saved deterministic Policy Gate and Off-Hours settings.', tone: 'good' });
+      toast.success('Policy settings saved', 'Deterministic Policy Gate updated immediately.');
       await load();
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Failed to save policy settings',
-        tone: 'bad',
-      });
+      toast.error('Failed to save policy', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -252,7 +301,6 @@ export default function PoliciesPage() {
   async function saveVault(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setStatusMsg(null);
     try {
       await apiRequest('/v1/cockpit/vault-config', {
         method: 'PUT',
@@ -269,16 +317,10 @@ export default function PoliciesPage() {
         }),
       });
       setBwSession('');
-      setStatusMsg({
-        text: 'Saved live Vault configuration. Payment cards remain permanently blocked.',
-        tone: 'good',
-      });
+      toast.success('Vault configuration saved', 'Payment cards remain unconditionally blocked.');
       await load();
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Failed to save vault config',
-        tone: 'bad',
-      });
+      toast.error('Failed to save vault config', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -286,7 +328,6 @@ export default function PoliciesPage() {
 
   async function testVaultConnection() {
     setBusy(true);
-    setStatusMsg(null);
     try {
       const res = await apiRequest<{
         adapterKind: string;
@@ -296,15 +337,12 @@ export default function PoliciesPage() {
         permittedForOwner: number;
         permittedForHq: number;
       }>('/v1/cockpit/vault-config/test', { method: 'POST' });
-      setStatusMsg({
-        text: `Vault ok (${res.adapterKind}, ${res.latencyMs}ms): ${res.totalItems} items, ${res.blockedCards} cards blocked, ${res.permittedForHq} HQ-ready.`,
-        tone: 'good',
-      });
+      toast.success(
+        `Vault verified in ${res.latencyMs}ms`,
+        `${res.totalItems} items, ${res.blockedCards} cards blocked, ${res.permittedForHq} HQ-ready.`,
+      );
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Vault connection test failed',
-        tone: 'bad',
-      });
+      toast.error('Vault connection failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -313,7 +351,6 @@ export default function PoliciesPage() {
   async function addBuiltInVaultItem(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setStatusMsg(null);
     try {
       await apiRequest('/v1/cockpit/vault-items', {
         method: 'POST',
@@ -330,13 +367,10 @@ export default function PoliciesPage() {
       setItemUsername('');
       setItemPassword('');
       setItemTotp('');
-      setStatusMsg({ text: 'Added encrypted login item to built-in Vault.', tone: 'good' });
+      toast.success('Encrypted login stored in built-in Vault.');
       await load();
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Failed to add vault item',
-        tone: 'bad',
-      });
+      toast.error('Failed to add vault item', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -345,7 +379,6 @@ export default function PoliciesPage() {
   async function createInbox(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setStatusMsg(null);
     try {
       const res = await apiRequest<{ inboundWebhookUrl: string }>(
         '/v1/cockpit/verification-inboxes',
@@ -356,13 +389,10 @@ export default function PoliciesPage() {
       );
       setCreatedWebhookUrl(res.inboundWebhookUrl);
       setInboxEmail('');
-      setStatusMsg({ text: 'Created inbound verification email webhook.', tone: 'good' });
+      toast.success('Verification inbox webhook created.');
       await load();
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Failed to create inbox',
-        tone: 'bad',
-      });
+      toast.error('Failed to create inbox', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -371,7 +401,6 @@ export default function PoliciesPage() {
   async function addSop(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setStatusMsg(null);
     try {
       const slug = sopTitle
         .toLowerCase()
@@ -388,13 +417,10 @@ export default function PoliciesPage() {
       });
       setSopTitle('');
       setSopBody('');
-      setStatusMsg({ text: 'Saved Standing SOP for HQ Supervisor.', tone: 'good' });
+      toast.success('Saved Standing SOP for Tier 1 HQ Supervisor.');
       await load();
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Failed to save SOP',
-        tone: 'bad',
-      });
+      toast.error('Failed to save SOP', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -403,7 +429,6 @@ export default function PoliciesPage() {
   async function addRule(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setStatusMsg(null);
     try {
       const action =
         ruleEffect === 'deny'
@@ -426,138 +451,151 @@ export default function PoliciesPage() {
       setRuleName('');
       setRuleKind('');
       setRuleDomain('');
-      setStatusMsg({ text: 'Added deterministic policy rule.', tone: 'good' });
+      toast.success('Deterministic policy rule added.');
       await load();
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Failed to add policy rule',
-        tone: 'bad',
-      });
+      toast.error('Failed to add policy rule', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
   }
 
-  async function deleteResource(path: string, successText: string) {
+  async function executePendingDelete() {
+    if (!pendingDelete) return;
     setBusy(true);
-    setStatusMsg(null);
     try {
-      await apiRequest(path, { method: 'DELETE' });
-      setStatusMsg({ text: successText, tone: 'good' });
+      await apiRequest(pendingDelete.path, { method: 'DELETE' });
+      toast.success(pendingDelete.successText);
+      setPendingDelete(null);
       await load();
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Delete failed',
-        tone: 'bad',
-      });
+      toast.error('Delete failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function copyWebhook() {
+    if (!createdWebhookUrl) return;
+    try {
+      await navigator.clipboard.writeText(createdWebhookUrl);
+      toast.success('Copied inbound email webhook URL.');
+    } catch {
+      toast.info('Copy the URL manually from the highlight box.');
     }
   }
 
   return (
-    <CockpitShell>
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-lg font-semibold tracking-[-0.02em]">Policies, vault, and off-hours</h1>
-          <p className="text-xs text-[var(--tx2)]">
-            Deterministic rules evaluated before any AI acts, live Bitwarden login broker, and verification OTPs
-          </p>
-        </div>
-        {statusMsg ? <Badge tone={statusMsg.tone}>{statusMsg.text}</Badge> : null}
+    <CockpitShell
+      title="Policies & vault"
+      subtitle="Deterministic spend ceilings, off-hours schedule, zero-knowledge login broker, rules, and SOPs"
+    >
+      <div className="mb-5">
+        <Tabs<PolicyTab>
+          value={tab}
+          onChange={setTab}
+          tabs={[
+            {
+              id: 'guardrails',
+              label: 'Guardrails & spend',
+              icon: <ShieldCheck className="h-3.5 w-3.5" />,
+            },
+            {
+              id: 'offhours',
+              label: 'Off-hours',
+              icon: <Moon className="h-3.5 w-3.5" />,
+            },
+            {
+              id: 'vault',
+              label: 'Vault & email OTP',
+              count: (data?.builtInVaultItems.length ?? 0) + (data?.verificationInboxes.length ?? 0),
+              icon: <KeyRound className="h-3.5 w-3.5" />,
+            },
+            {
+              id: 'rules',
+              label: 'Rules & SOPs',
+              count: (data?.policy.rules.length ?? 0) + (data?.standingSops.length ?? 0),
+              icon: <Scale className="h-3.5 w-3.5" />,
+            },
+          ]}
+        />
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Panel className="p-5">
-          <h2 className="text-sm font-semibold mb-3 flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-[var(--ac)]" />
-            Owner facade, spend ceilings, and off-hours
-          </h2>
-          <form onSubmit={savePolicy} className="flex flex-col gap-3">
-            <Field
-              label="Owner display name"
-              hint="Shown to all external worker agents on MCP tools and replies."
-            >
-              <Input value={ownerDisplayName} onChange={(e) => setOwnerDisplayName(e.target.value)} />
-            </Field>
+      {loading ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Skeleton className="h-72" />
+          <Skeleton className="h-72" />
+        </div>
+      ) : null}
 
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="HQ single cap (cents)">
-                <Input
-                  type="number"
-                  min={0}
-                  className="tabular-nums"
-                  value={hqSingleCap}
-                  onChange={(e) => setHqSingleCap(e.target.value)}
-                />
-              </Field>
-              <Field label="HQ 24h rolling cap (cents)">
-                <Input
-                  type="number"
-                  min={0}
-                  className="tabular-nums"
-                  value={hqDailyCap}
-                  onChange={(e) => setHqDailyCap(e.target.value)}
-                />
-              </Field>
-              <Field label="VA single cap (cents)">
-                <Input
-                  type="number"
-                  min={0}
-                  className="tabular-nums"
-                  value={vaSingleCap}
-                  onChange={(e) => setVaSingleCap(e.target.value)}
-                />
-              </Field>
-              <Field label="VA 24h rolling cap (cents)">
-                <Input
-                  type="number"
-                  min={0}
-                  className="tabular-nums"
-                  value={vaDailyCap}
-                  onChange={(e) => setVaDailyCap(e.target.value)}
-                />
-              </Field>
+      {/* TAB 1: GUARDRAILS & SPEND */}
+      {!loading && tab === 'guardrails' ? (
+        <form onSubmit={savePolicy} className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <Panel className="lg:col-span-7 p-5 flex flex-col gap-4">
+            <div>
+              <h2 className="text-sm font-semibold">Opaque Owner Facade & USD spend ceilings</h2>
+              <p className="text-xs text-[var(--tx2)] mt-0.5">
+                Evaluated deterministically in code before any AI model or specialist sees a request.
+              </p>
             </div>
 
-            <div className="flex flex-col gap-2 text-xs pt-1">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={hqEnabled}
-                  onChange={(e) => setHqEnabled(e.target.checked)}
+            <Field
+              label="Owner display name"
+              hint="Shown to all external worker agents on MCP tool definitions and replies."
+            >
+              <Input
+                required
+                value={ownerDisplayName}
+                onChange={(e) => setOwnerDisplayName(e.target.value)}
+              />
+            </Field>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <Field label="Tier 1 HQ single cap (USD)" hint="Default $0.00 keeps HQ spend-free.">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="tabular-nums"
+                  value={hqSingleDollars}
+                  onChange={(e) => setHqSingleDollars(e.target.value)}
                 />
-                Enable Tier 1 HQ Supervisor
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={hqCanActOnScreen}
-                  onChange={(e) => setHqCanActOnScreen(e.target.checked)}
+              </Field>
+              <Field label="Tier 1 HQ 24h rolling cap (USD)">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="tabular-nums"
+                  value={hqDailyDollars}
+                  onChange={(e) => setHqDailyDollars(e.target.value)}
                 />
-                Allow HQ Supervisor to act directly on shared remote screens (non-CAPTCHA)
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={hqCanBlindFillVault}
-                  onChange={(e) => setHqCanBlindFillVault(e.target.checked)}
+              </Field>
+              <Field label="Tier 2 Specialist single cap (USD)">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="tabular-nums"
+                  value={vaSingleDollars}
+                  onChange={(e) => setVaSingleDollars(e.target.value)}
                 />
-                Allow privileged HQ Supervisor scoped Blind-Fill logins
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={allowUnmanagedVa}
-                  onChange={(e) => setAllowUnmanagedVa(e.target.checked)}
+              </Field>
+              <Field label="Tier 2 Specialist 24h rolling cap (USD)">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="tabular-nums"
+                  value={vaDailyDollars}
+                  onChange={(e) => setVaDailyDollars(e.target.value)}
                 />
-                Allow unmanaged external remote links (NoMachine) for Vetted Contractors
-              </label>
+              </Field>
             </div>
 
             <Field
               label="Allowed noVNC RFB hosts or CIDRs (comma separated)"
-              hint="SSRF allowlist for managed noVNC proxy targets (e.g. 127.0.0.1, ::1, 100.64.0.0/10)."
+              hint="Strict SSRF allowlist for managed noVNC proxy targets (e.g. 127.0.0.1, ::1, 100.64.0.0/10)."
             >
               <Input
                 value={allowedRfbHosts}
@@ -567,19 +605,76 @@ export default function PoliciesPage() {
               />
             </Field>
 
-            <div className="pt-3 border-t border-[var(--ln)] flex flex-col gap-2.5">
-              <div className="text-xs font-medium flex items-center gap-1.5">
-                <Moon className="h-3.5 w-3.5 text-[var(--ac)]" />
-                Owner off-hours window
-              </div>
-              <label className="flex items-center gap-2 text-xs cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={offHoursEnabled}
-                  onChange={(e) => setOffHoursEnabled(e.target.checked)}
-                />
-                Enable off-hours schedule (non-critical interrupts queue silently)
-              </label>
+            <div>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                <Check className="h-3.5 w-3.5" />
+                Save guardrails
+              </Button>
+            </div>
+          </Panel>
+
+          <Panel className="lg:col-span-5 p-5 flex flex-col gap-3 self-start">
+            <div>
+              <h2 className="text-sm font-semibold">Tier capability toggles</h2>
+              <p className="text-xs text-[var(--tx2)] mt-0.5">
+                Control what Tier 1 HQ Supervisor and Tier 2 VAs are permitted to execute.
+              </p>
+            </div>
+
+            <div className="divide-y divide-[var(--ln)]">
+              <Switch
+                checked={hqEnabled}
+                onChange={setHqEnabled}
+                label="Enable Tier 1 HQ Supervisor"
+                description="Let your configured model or self-hosted runner handle routine blocks first."
+              />
+              <Switch
+                checked={hqCanActOnScreen}
+                onChange={setHqCanActOnScreen}
+                label="Allow HQ screen actions (non-CAPTCHA)"
+                description="Permits self-hosted HQ runners to attach to isolated browser sessions."
+              />
+              <Switch
+                checked={hqCanBlindFillVault}
+                onChange={setHqCanBlindFillVault}
+                label="Allow scoped HQ Vault Blind-Fill"
+                description="HQ can inject domain-scoped logins without ever reading plaintext secrets."
+              />
+              <Switch
+                checked={allowUnmanagedVa}
+                onChange={setAllowUnmanagedVa}
+                label="Allow unmanaged links for Vetted VAs"
+                description="Permits sharing external remote links (e.g. NoMachine) with Tier 2 contractors."
+              />
+            </div>
+          </Panel>
+        </form>
+      ) : null}
+
+      {/* TAB 2: OFF-HOURS */}
+      {!loading && tab === 'offhours' ? (
+        <form onSubmit={savePolicy} className="max-w-2xl">
+          <Panel className="p-5 flex flex-col gap-4">
+            <div>
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Moon className="h-4 w-4 text-[var(--ac)]" />
+                Owner off-hours & quiet window
+              </h2>
+              <p className="text-xs text-[var(--tx2)] mt-0.5">
+                During off-hours, non-critical interrupts queue silently in the Cockpit while Tier 1
+                HQ and Tier 2 Specialists continue within policy caps.
+              </p>
+            </div>
+
+            <Switch
+              checked={offHoursEnabled}
+              onChange={setOffHoursEnabled}
+              label="Enable off-hours schedule"
+              description="Silences routine Telegram alerts inside the active quiet window."
+            />
+
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium">Active days</span>
               <div className="flex flex-wrap gap-1.5">
                 {WEEKDAYS.map((day) => {
                   const active = offHoursDays.includes(day.id);
@@ -588,10 +683,10 @@ export default function PoliciesPage() {
                       key={day.id}
                       type="button"
                       onClick={() => toggleOffHoursDay(day.id)}
-                      className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                      className={`px-3 py-1.5 rounded-md text-xs font-medium border cursor-pointer transition-colors ${
                         active
                           ? 'border-[var(--ac)] bg-[var(--s2)] text-[var(--tx)]'
-                          : 'border-[var(--ln)] bg-[var(--bg)] text-[var(--tx3)]'
+                          : 'border-[var(--ln)] bg-[var(--bg)] text-[var(--tx3)] hover:text-[var(--tx)]'
                       }`}
                     >
                       {day.label}
@@ -599,49 +694,86 @@ export default function PoliciesPage() {
                   );
                 })}
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                <Field label="Timezone">
-                  <Input value={offHoursTz} onChange={(e) => setOffHoursTz(e.target.value)} />
-                </Field>
-                <Field label="Start (HH:MM)">
-                  <Input
-                    className="tabular-nums"
-                    value={offHoursStart}
-                    onChange={(e) => setOffHoursStart(e.target.value)}
-                  />
-                </Field>
-                <Field label="End (HH:MM)">
-                  <Input
-                    className="tabular-nums"
-                    value={offHoursEnd}
-                    onChange={(e) => setOffHoursEnd(e.target.value)}
-                  />
-                </Field>
-              </div>
-              <label className="flex items-center gap-2 text-xs cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={strictSleep}
-                  onChange={(e) => setStrictSleep(e.target.checked)}
-                />
-                Strict sleep (block even critical Bark rings during off-hours)
-              </label>
             </div>
 
-            <Button type="submit" variant="primary" size="sm" className="self-start" disabled={busy}>
-              <Check className="h-3.5 w-3.5" />
-              Save policy settings
-            </Button>
-          </form>
-        </Panel>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <Field label="Timezone (IANA)">
+                <Select
+                  value={TIMEZONE_PRESETS.includes(offHoursTz) ? offHoursTz : '__custom__'}
+                  onChange={(e) => {
+                    if (e.target.value !== '__custom__') setOffHoursTz(e.target.value);
+                  }}
+                >
+                  {TIMEZONE_PRESETS.map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
+                  {!TIMEZONE_PRESETS.includes(offHoursTz) ? (
+                    <option value="__custom__">{offHoursTz}</option>
+                  ) : null}
+                </Select>
+              </Field>
+              <Field label="Start (HH:MM)">
+                <Input
+                  type="time"
+                  className="tabular-nums"
+                  value={offHoursStart}
+                  onChange={(e) => setOffHoursStart(e.target.value)}
+                />
+              </Field>
+              <Field label="End (HH:MM)">
+                <Input
+                  type="time"
+                  className="tabular-nums"
+                  value={offHoursEnd}
+                  onChange={(e) => setOffHoursEnd(e.target.value)}
+                />
+              </Field>
+            </div>
 
-        <Panel className="p-5 flex flex-col gap-5">
-          <div>
-            <div className="flex items-center justify-between gap-2 mb-3">
-              <h2 className="text-sm font-semibold flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-[var(--ac)]" />
-                Login broker and Bitwarden vault
-              </h2>
+            <Field label="Custom IANA timezone override (optional)">
+              <Input
+                value={offHoursTz}
+                onChange={(e) => setOffHoursTz(e.target.value)}
+                placeholder="Europe/Berlin"
+                className="font-mono text-xs"
+              />
+            </Field>
+
+            <div className="pt-2 border-t border-[var(--ln)]">
+              <Switch
+                checked={strictSleep}
+                onChange={setStrictSleep}
+                label="Strict sleep mode"
+                description="Suppresses even critical Bark emergency rings until the off-hours window ends."
+              />
+            </div>
+
+            <div>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                <Check className="h-3.5 w-3.5" />
+                Save off-hours schedule
+              </Button>
+            </div>
+          </Panel>
+        </form>
+      ) : null}
+
+      {/* TAB 3: VAULT & EMAIL OTP */}
+      {!loading && tab === 'vault' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <Panel className="lg:col-span-7 p-5 flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold flex items-center gap-2">
+                  <KeyRound className="h-4 w-4 text-[var(--ac)]" />
+                  Live credential vault & Bitwarden broker
+                </h2>
+                <p className="text-xs text-[var(--tx2)] mt-0.5">
+                  Server-side Blind-Fill types secrets directly into isolated noVNC streams.
+                </p>
+              </div>
               <Badge tone="bad">
                 <CreditCard className="h-3 w-3" />
                 Payment cards: always blocked
@@ -662,7 +794,7 @@ export default function PoliciesPage() {
               </Field>
 
               {vaultAdapter === 'bitwarden_serve' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <Field label="bw serve URL">
                     <Input value={bwEndpoint} onChange={(e) => setBwEndpoint(e.target.value)} />
                   </Field>
@@ -692,7 +824,7 @@ export default function PoliciesPage() {
               </Field>
 
               {vaultAccessMode === 'allowlist' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <Field label="Allowed domains (comma separated)">
                     <Input
                       value={allowedDomains}
@@ -718,7 +850,7 @@ export default function PoliciesPage() {
                 />
               </Field>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <Field label="Excluded domains (comma separated)">
                   <Input
                     value={excludedDomains}
@@ -735,8 +867,9 @@ export default function PoliciesPage() {
                 </Field>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                  <Check className="h-3.5 w-3.5" />
                   Save vault config
                 </Button>
                 <Button
@@ -746,133 +879,152 @@ export default function PoliciesPage() {
                   disabled={busy}
                   onClick={() => void testVaultConnection()}
                 >
+                  <Activity className="h-3.5 w-3.5" />
                   Test vault connection
                 </Button>
               </div>
             </form>
-          </div>
+          </Panel>
 
-          <div className="pt-4 border-t border-[var(--ln)]">
-            <h3 className="text-xs font-semibold mb-2">Add login to built-in Vault</h3>
-            <form onSubmit={addBuiltInVaultItem} className="grid grid-cols-2 gap-2">
-              <Input
-                required
-                placeholder="Label (e.g. Google Work)"
-                value={itemLabel}
-                onChange={(e) => setItemLabel(e.target.value)}
-              />
-              <Input
-                required
-                placeholder="Domain (e.g. accounts.google.com)"
-                value={itemDomain}
-                onChange={(e) => setItemDomain(e.target.value)}
-              />
-              <Input
-                required
-                placeholder="Username or email"
-                value={itemUsername}
-                onChange={(e) => setItemUsername(e.target.value)}
-              />
-              <Input
-                required
-                type="password"
-                placeholder="Password"
-                value={itemPassword}
-                onChange={(e) => setItemPassword(e.target.value)}
-              />
-              <Input
-                placeholder="Optional TOTP Base32 seed or otpauth:// URI"
-                value={itemTotp}
-                onChange={(e) => setItemTotp(e.target.value)}
-                className="col-span-2 font-mono text-xs"
-              />
-              <Button type="submit" size="sm" className="col-span-2" disabled={busy}>
-                <Plus className="h-3.5 w-3.5" />
-                Store encrypted login
-              </Button>
-            </form>
-            {(data?.builtInVaultItems.length ?? 0) > 0 ? (
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {data?.builtInVaultItems.map((it) => (
-                  <Badge key={it.id} tone="neutral">
-                    {it.label} ({it.domain})
-                    <button
-                      type="button"
-                      aria-label={`Delete ${it.label}`}
-                      disabled={busy}
-                      onClick={() =>
-                        void deleteResource(
-                          `/v1/cockpit/vault-items/${it.id}`,
-                          `Deleted vault item ${it.label}.`,
-                        )
-                      }
-                      className="ml-1 text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </Badge>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        </Panel>
+          <div className="lg:col-span-5 flex flex-col gap-5">
+            <Panel className="p-5 flex flex-col gap-3">
+              <h3 className="text-sm font-semibold">Built-in encrypted logins</h3>
+              <form onSubmit={addBuiltInVaultItem} className="grid grid-cols-2 gap-2">
+                <Input
+                  required
+                  placeholder="Label (e.g. Google Work)"
+                  value={itemLabel}
+                  onChange={(e) => setItemLabel(e.target.value)}
+                />
+                <Input
+                  required
+                  placeholder="Domain (accounts.google.com)"
+                  value={itemDomain}
+                  onChange={(e) => setItemDomain(e.target.value)}
+                />
+                <Input
+                  required
+                  placeholder="Username or email"
+                  value={itemUsername}
+                  onChange={(e) => setItemUsername(e.target.value)}
+                />
+                <Input
+                  required
+                  type="password"
+                  placeholder="Password"
+                  value={itemPassword}
+                  onChange={(e) => setItemPassword(e.target.value)}
+                />
+                <Input
+                  placeholder="Optional TOTP Base32 seed or otpauth:// URI"
+                  value={itemTotp}
+                  onChange={(e) => setItemTotp(e.target.value)}
+                  className="col-span-2 font-mono text-xs"
+                />
+                <Button type="submit" size="sm" variant="secondary" className="col-span-2" disabled={busy}>
+                  <Plus className="h-3.5 w-3.5" />
+                  Store encrypted login
+                </Button>
+              </form>
 
-        <Panel className="p-5 flex flex-col gap-4">
-          <div>
-            <h2 className="text-sm font-semibold mb-3 flex items-center gap-2">
-              <Mail className="h-4 w-4 text-[var(--ac)]" />
-              Verification code inbox (email OTPs)
-            </h2>
-            <form onSubmit={createInbox} className="flex gap-2 mb-3">
-              <Input
-                type="email"
-                required
-                placeholder="verify@yourdomain.com"
-                value={inboxEmail}
-                onChange={(e) => setInboxEmail(e.target.value)}
-              />
-              <Button type="submit" size="sm" variant="primary" disabled={busy}>
-                Create webhook
-              </Button>
-            </form>
-            {createdWebhookUrl ? (
-              <div className="rounded-md border border-[var(--ac)] bg-[var(--bg)] p-2.5 text-[11px] font-mono break-all mb-3">
-                Forward verification emails to: {createdWebhookUrl}
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {(data?.builtInVaultItems.length ?? 0) === 0 ? (
+                  <span className="text-xs text-[var(--tx3)]">No built-in login items yet.</span>
+                ) : (
+                  data?.builtInVaultItems.map((it) => (
+                    <Badge key={it.id} tone="neutral">
+                      {it.label} ({it.domain})
+                      <button
+                        type="button"
+                        aria-label={`Delete ${it.label}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setPendingDelete({
+                            path: `/v1/cockpit/vault-items/${it.id}`,
+                            title: `Delete login "${it.label}"?`,
+                            successText: `Deleted vault item ${it.label}.`,
+                          })
+                        }
+                        className="ml-1 text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </Badge>
+                  ))
+                )}
               </div>
-            ) : null}
-            <div className="flex flex-wrap gap-1.5">
-              {(data?.verificationInboxes.length ?? 0) === 0 ? (
-                <span className="text-xs text-[var(--tx3)]">No verification inboxes yet.</span>
-              ) : (
-                data?.verificationInboxes.map((inbox) => (
-                  <Badge key={inbox.id} tone="neutral">
-                    {inbox.inboxAddress}
-                    <button
-                      type="button"
-                      aria-label={`Delete ${inbox.inboxAddress}`}
-                      disabled={busy}
-                      onClick={() =>
-                        void deleteResource(
-                          `/v1/cockpit/verification-inboxes/${inbox.id}`,
-                          `Removed inbox ${inbox.inboxAddress}.`,
-                        )
-                      }
-                      className="ml-1 text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </Badge>
-                ))
-              )}
+            </Panel>
+
+            <Panel className="p-5 flex flex-col gap-3">
+              <h3 className="text-sm font-semibold flex items-center gap-2">
+                <Mail className="h-4 w-4 text-[var(--ac)]" />
+                Verification code inbox (Email OTP)
+              </h3>
+              <form onSubmit={createInbox} className="flex gap-2">
+                <Input
+                  type="email"
+                  required
+                  placeholder="verify@yourdomain.com"
+                  value={inboxEmail}
+                  onChange={(e) => setInboxEmail(e.target.value)}
+                />
+                <Button type="submit" size="sm" variant="primary" disabled={busy}>
+                  Create
+                </Button>
+              </form>
+              {createdWebhookUrl ? (
+                <div className="rounded-md border border-[var(--ac)] bg-[var(--bg)] p-2.5 text-[11px] flex items-center justify-between gap-2">
+                  <span className="font-mono break-all text-[var(--tx)]">{createdWebhookUrl}</span>
+                  <Button size="sm" variant="ghost" onClick={() => void copyWebhook()}>
+                    <Copy className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              ) : null}
+              <div className="flex flex-wrap gap-1.5">
+                {(data?.verificationInboxes.length ?? 0) === 0 ? (
+                  <span className="text-xs text-[var(--tx3)]">No verification inboxes yet.</span>
+                ) : (
+                  data?.verificationInboxes.map((inbox) => (
+                    <Badge key={inbox.id} tone="neutral">
+                      {inbox.inboxAddress}
+                      <button
+                        type="button"
+                        aria-label={`Delete ${inbox.inboxAddress}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setPendingDelete({
+                            path: `/v1/cockpit/verification-inboxes/${inbox.id}`,
+                            title: `Remove verification inbox "${inbox.inboxAddress}"?`,
+                            successText: `Removed inbox ${inbox.inboxAddress}.`,
+                          })
+                        }
+                        className="ml-1 text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </Badge>
+                  ))
+                )}
+              </div>
+            </Panel>
+          </div>
+        </div>
+      ) : null}
+
+      {/* TAB 4: RULES & SOPS */}
+      {!loading && tab === 'rules' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <Panel className="p-5 flex flex-col gap-4 self-start">
+            <div>
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Scale className="h-4 w-4 text-[var(--ac)]" />
+                Custom deterministic policy rules
+              </h2>
+              <p className="text-xs text-[var(--tx2)] mt-0.5">
+                Force specific request kinds or domains to Owner, Specialist, or hard-deny.
+              </p>
             </div>
-          </div>
-
-          <div className="pt-4 border-t border-[var(--ln)]">
-            <h2 className="text-sm font-semibold mb-3 flex items-center gap-2">
-              <Scale className="h-4 w-4 text-[var(--ac)]" />
-              Custom deterministic policy rules
-            </h2>
-            <form onSubmit={addRule} className="grid grid-cols-2 gap-2 mb-3">
+            <form onSubmit={addRule} className="grid grid-cols-2 gap-2.5">
               <Input
                 required
                 minLength={2}
@@ -883,12 +1035,12 @@ export default function PoliciesPage() {
               />
               <Select value={ruleKind} onChange={(e) => setRuleKind(e.target.value)}>
                 <option value="">Any request kind</option>
-                <option value="approval">approval</option>
-                <option value="login_required">login_required</option>
-                <option value="human_task">human_task</option>
-                <option value="blocker">blocker</option>
-                <option value="clarification">clarification</option>
-                <option value="refusal">refusal</option>
+                <option value="approval">Approval</option>
+                <option value="login_required">Login / 2FA</option>
+                <option value="human_task">Human task</option>
+                <option value="blocker">Blocker</option>
+                <option value="clarification">Clarification</option>
+                <option value="refusal">Agent refusal</option>
               </Select>
               <Input
                 placeholder="Domain contains (optional)"
@@ -904,27 +1056,42 @@ export default function PoliciesPage() {
               >
                 <option value="force_owner">Require Owner approval</option>
                 <option value="force_specialist">Require Human Specialist or Owner</option>
-                <option value="deny">Hard deny (refusal_upheld)</option>
+                <option value="deny">Hard deny (uphold refusal immediately)</option>
               </Select>
-              <Button type="submit" size="sm" variant="secondary" className="col-span-2" disabled={busy}>
+              <Button type="submit" size="sm" variant="primary" className="col-span-2" disabled={busy}>
                 <Plus className="h-3.5 w-3.5" />
                 Add policy rule
               </Button>
             </form>
-            <div className="space-y-1.5">
+
+            <div className="space-y-2 pt-2 border-t border-[var(--ln)]">
               {(data?.policy.rules.length ?? 0) === 0 ? (
-                <div className="text-xs text-[var(--tx3)]">No custom rules configured.</div>
+                <div className="text-xs text-[var(--tx3)]">No custom rules configured yet.</div>
               ) : (
                 data?.policy.rules.map((r) => (
                   <div
                     key={r.id}
-                    className="rounded border border-[var(--ln)] bg-[var(--bg)] px-2.5 py-2 text-xs flex items-center justify-between gap-2"
+                    className="rounded-md border border-[var(--ln)] bg-[var(--bg)] px-3 py-2.5 text-xs flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0">
-                      <span className="font-medium">{r.name}</span>{' '}
-                      <span className="text-[var(--tx3)]">
-                        ({r.action.deny ? 'deny' : r.action.forceTier ? `min: ${r.action.forceTier}` : 'custom'})
-                      </span>
+                      <div className="font-medium text-[var(--tx)]">{r.name}</div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                        <Badge tone={r.action.deny ? 'bad' : 'accent'}>
+                          {r.action.deny
+                            ? 'Hard deny'
+                            : r.action.forceTier
+                              ? formatTierLabel(r.action.forceTier)
+                              : 'Custom'}
+                        </Badge>
+                        {r.match.kinds?.map((k) => (
+                          <Badge key={k} tone="neutral">
+                            {formatKindLabel(k)}
+                          </Badge>
+                        ))}
+                        {r.match.domainContains ? (
+                          <Badge tone="neutral">{r.match.domainContains}</Badge>
+                        ) : null}
+                      </div>
                     </div>
                     <Button
                       size="sm"
@@ -932,7 +1099,11 @@ export default function PoliciesPage() {
                       aria-label={`Delete ${r.name}`}
                       disabled={busy}
                       onClick={() =>
-                        void deleteResource(`/v1/cockpit/rules/${r.id}`, `Deleted rule ${r.name}.`)
+                        setPendingDelete({
+                          path: `/v1/cockpit/rules/${r.id}`,
+                          title: `Delete policy rule "${r.name}"?`,
+                          successText: `Deleted rule ${r.name}.`,
+                        })
                       }
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -941,58 +1112,88 @@ export default function PoliciesPage() {
                 ))
               )}
             </div>
-          </div>
-        </Panel>
+          </Panel>
 
-        <Panel className="p-5">
-          <h2 className="text-sm font-semibold mb-3">Standing SOPs (Tier 1 HQ Supervisor)</h2>
-          <form onSubmit={addSop} className="flex flex-col gap-2.5 mb-3">
-            <Input
-              required
-              minLength={2}
-              placeholder="SOP title (e.g. Routine analytics exports)"
-              value={sopTitle}
-              onChange={(e) => setSopTitle(e.target.value)}
-            />
-            <TextArea
-              required
-              minLength={5}
-              rows={3}
-              placeholder="Rules and context the HQ Supervisor may use to unblock workers automatically."
-              value={sopBody}
-              onChange={(e) => setSopBody(e.target.value)}
-            />
-            <Button type="submit" size="sm" variant="secondary" className="self-start" disabled={busy}>
-              <Plus className="h-3.5 w-3.5" />
-              Add SOP
-            </Button>
-          </form>
-          <div className="space-y-2">
-            {data?.standingSops.map((s) => (
-              <div
-                key={s.id}
-                className="rounded border border-[var(--ln)] bg-[var(--bg)] p-2.5 text-xs flex items-start justify-between gap-2"
-              >
-                <div>
-                  <div className="font-medium">{s.title}</div>
-                  <div className="text-[var(--tx2)] mt-0.5 line-clamp-2">{s.bodyMarkdown}</div>
-                </div>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Delete ${s.title}`}
-                  disabled={busy}
-                  onClick={() =>
-                    void deleteResource(`/v1/cockpit/sops/${s.id}`, `Deleted SOP ${s.title}.`)
-                  }
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            ))}
-          </div>
-        </Panel>
-      </div>
+          <Panel className="p-5 flex flex-col gap-4 self-start">
+            <div>
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <FileText className="h-4 w-4 text-[var(--ac)]" />
+                Standing SOPs (Tier 1 HQ Supervisor)
+              </h2>
+              <p className="text-xs text-[var(--tx2)] mt-0.5">
+                Pre-approved guidance and preferences the HQ Supervisor uses to unblock agents fast.
+              </p>
+            </div>
+            <form onSubmit={addSop} className="flex flex-col gap-2.5">
+              <Input
+                required
+                minLength={2}
+                placeholder="SOP title (e.g. Routine analytics exports)"
+                value={sopTitle}
+                onChange={(e) => setSopTitle(e.target.value)}
+              />
+              <TextArea
+                required
+                minLength={5}
+                rows={4}
+                placeholder="Rules and context the HQ Supervisor may use to unblock workers automatically."
+                value={sopBody}
+                onChange={(e) => setSopBody(e.target.value)}
+              />
+              <Button type="submit" size="sm" variant="primary" className="self-start" disabled={busy}>
+                <Plus className="h-3.5 w-3.5" />
+                Add standing SOP
+              </Button>
+            </form>
+
+            <div className="space-y-2 pt-2 border-t border-[var(--ln)]">
+              {(data?.standingSops.length ?? 0) === 0 ? (
+                <div className="text-xs text-[var(--tx3)]">No standing SOPs configured yet.</div>
+              ) : (
+                data?.standingSops.map((s) => (
+                  <div
+                    key={s.id}
+                    className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs flex items-start justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--tx)]">{s.title}</div>
+                      <div className="text-[var(--tx2)] mt-1 whitespace-pre-wrap line-clamp-3">
+                        {s.bodyMarkdown}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-label={`Delete ${s.title}`}
+                      disabled={busy}
+                      onClick={() =>
+                        setPendingDelete({
+                          path: `/v1/cockpit/sops/${s.id}`,
+                          title: `Delete SOP "${s.title}"?`,
+                          successText: `Deleted SOP ${s.title}.`,
+                        })
+                      }
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                ))
+              )}
+            </div>
+          </Panel>
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        onClose={() => setPendingDelete(null)}
+        onConfirm={() => void executePendingDelete()}
+        title={pendingDelete?.title ?? 'Confirm delete'}
+        description="This configuration will be removed immediately."
+        confirmLabel="Delete"
+        danger
+        busy={busy}
+      />
     </CockpitShell>
   );
 }

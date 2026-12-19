@@ -1,5 +1,6 @@
 'use client';
 
+import clsx from 'clsx';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,19 +9,45 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Maximize2,
+  Minimize2,
   Monitor,
+  Moon,
+  Plus,
   RefreshCw,
   Shield,
   Smartphone,
+  Sun,
+  Trash2,
 } from 'lucide-react';
 import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { Badge, Button, Field, Input, Panel, Select, TextArea } from '@/components/ui';
-import { apiRequest, formatCents } from '@/lib/api';
+import { useToast } from '@/components/toast';
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Field,
+  Input,
+  Panel,
+  Select,
+  TextArea,
+} from '@/components/ui';
+import { apiRequest } from '@/lib/api';
+import {
+  dollarsInputToCents,
+  formatCentsUsd,
+  formatCountdown,
+  formatKindLabel,
+  formatRemoteModeLabel,
+  formatTrustTierLabel,
+} from '@/lib/format';
 
 interface PortalPayload {
   sessionId: string;
   escalationId: string;
+  workspaceName?: string;
+  ownerDisplayName?: string;
   kind: string;
   urgency: string;
   summary: string;
@@ -37,26 +64,42 @@ interface PortalPayload {
   permittedVaultItems: { id: string; label: string; domain: string }[];
 }
 
+const THEME_STORAGE_KEY = 'ta_theme';
+
 export default function SpecialistPortalPage() {
   const params = useParams<{ token: string }>();
   const token = params?.token ?? '';
+  const toast = useToast();
 
   const [portal, setPortal] = useState<PortalPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+
   const [embedUrl, setEmbedUrl] = useState<string | null>(null);
+  const [fullscreenScreen, setFullscreenScreen] = useState(false);
   const [selectedVaultItem, setSelectedVaultItem] = useState<string>('');
   const [chosenOption, setChosenOption] = useState<string>('');
   const [directiveType, setDirectiveType] = useState<
     'handled_externally_resume' | 'resume_with_instructions' | 'terminate_task'
   >('handled_externally_resume');
-  const [reportedSpendCents, setReportedSpendCents] = useState('0');
+  const [reportedSpendDollars, setReportedSpendDollars] = useState('0.00');
   const [note, setNote] = useState('');
-  const [statusMsg, setStatusMsg] = useState<{ text: string; tone: 'good' | 'bad' } | null>(null);
+  const [deliverables, setDeliverables] = useState<{ key: string; value: string }[]>([]);
+  const [confirmEscalateOpen, setConfirmEscalateOpen] = useState(false);
+
   const [doneStatus, setDoneStatus] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    const current =
+      stored === 'light' || stored === 'dark'
+        ? stored
+        : (document.documentElement.getAttribute('data-theme') as 'dark' | 'light') || 'dark';
+    setTheme(current);
+    document.documentElement.setAttribute('data-theme', current);
+
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
@@ -71,24 +114,27 @@ export default function SpecialistPortalPage() {
       .catch((err) => setError(err instanceof Error ? err.message : 'Portal link unavailable'));
   }, [token]);
 
+  function toggleTheme() {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    document.documentElement.setAttribute('data-theme', next);
+    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+  }
+
   async function attachManagedSession() {
     setBusy(true);
-    setStatusMsg(null);
     try {
       const res = await apiRequest<{ wsUrl: string; embedUrl: string }>(
         `/v1/portal/${encodeURIComponent(token)}/attach`,
         { method: 'POST', auth: false },
       );
       setEmbedUrl(res.embedUrl);
-      setStatusMsg({
-        text: 'Single-use noVNC stream attached. Click an input field in the remote browser before using Blind-Fill.',
-        tone: 'good',
-      });
+      toast.success(
+        'Connected to isolated screen',
+        'Focus an input field in the remote browser before clicking Blind-Fill.',
+      );
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Attach failed',
-        tone: 'bad',
-      });
+      toast.error('Attach failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -96,7 +142,6 @@ export default function SpecialistPortalPage() {
 
   async function blindFill(field: 'username' | 'password' | 'totp' | 'email_otp') {
     setBusy(true);
-    setStatusMsg(null);
     try {
       await apiRequest(`/v1/portal/${encodeURIComponent(token)}/blind-fill`, {
         method: 'POST',
@@ -106,15 +151,12 @@ export default function SpecialistPortalPage() {
           field,
         }),
       });
-      setStatusMsg({
-        text: `Injected ${field} directly into the remote session without revealing the secret.`,
-        tone: 'good',
-      });
+      toast.success(
+        `Injected ${field.replace('_', ' ')}`,
+        'Typed server-side into the active session without exposing the secret.',
+      );
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Blind-Fill failed',
-        tone: 'bad',
-      });
+      toast.error('Blind-Fill failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -122,12 +164,19 @@ export default function SpecialistPortalPage() {
 
   async function handBackToAi() {
     setBusy(true);
-    setStatusMsg(null);
     try {
       const defaultMsg =
         directiveType === 'terminate_task'
           ? 'Unable to complete this step cleanly. Stop and wait for operator instructions.'
           : 'Completed the manual step on the shared session. Ready to resume.';
+
+      const structuredData: Record<string, string> = {};
+      for (const pair of deliverables) {
+        const k = pair.key.trim();
+        const v = pair.value.trim();
+        if (k && v) structuredData[k] = v;
+      }
+
       const res = await apiRequest<{ ok: true; status: string }>(
         `/v1/portal/${encodeURIComponent(token)}/handback`,
         {
@@ -137,17 +186,16 @@ export default function SpecialistPortalPage() {
             directiveType,
             message: note.trim() || defaultMsg,
             chosenOption: chosenOption || undefined,
-            reportedSpendCents: Math.max(0, Number(reportedSpendCents) || 0),
+            reportedSpendCents: dollarsInputToCents(reportedSpendDollars),
+            ...(Object.keys(structuredData).length > 0 ? { data: structuredData } : {}),
           }),
         },
       );
       setDoneStatus(res.status);
       setEmbedUrl(null);
+      setFullscreenScreen(false);
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Handback failed',
-        tone: 'bad',
-      });
+      toast.error('Handback failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -155,7 +203,6 @@ export default function SpecialistPortalPage() {
 
   async function escalateToOwner() {
     setBusy(true);
-    setStatusMsg(null);
     try {
       const res = await apiRequest<{ ok: true; status: string }>(
         `/v1/portal/${encodeURIComponent(token)}/escalate-to-owner`,
@@ -169,13 +216,12 @@ export default function SpecialistPortalPage() {
           }),
         },
       );
+      setConfirmEscalateOpen(false);
       setDoneStatus(res.status);
       setEmbedUrl(null);
+      setFullscreenScreen(false);
     } catch (err) {
-      setStatusMsg({
-        text: err instanceof Error ? err.message : 'Unable to escalate to owner',
-        tone: 'bad',
-      });
+      toast.error('Unable to escalate to owner', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -187,7 +233,7 @@ export default function SpecialistPortalPage() {
         <Panel className="max-w-md w-full p-6 text-center">
           <Lock className="h-6 w-6 text-[var(--bad)] mx-auto mb-2" />
           <h1 className="text-base font-semibold">Handoff link closed</h1>
-          <p className="text-xs text-[var(--tx2)] mt-1">{error}</p>
+          <p className="text-xs text-[var(--tx2)] mt-1 leading-relaxed">{error}</p>
         </Panel>
       </div>
     );
@@ -202,7 +248,7 @@ export default function SpecialistPortalPage() {
           <h1 className="text-base font-semibold">
             {heldForOwner ? 'Submitted for owner review' : 'Handed back cleanly'}
           </h1>
-          <p className="text-xs text-[var(--tx2)] mt-1">
+          <p className="text-xs text-[var(--tx2)] mt-1.5 leading-relaxed">
             {heldForOwner
               ? 'Your remote session link has been revoked and your handback note was routed to the workspace owner for final confirmation. You may close this tab.'
               : 'Your remote session link has been revoked and the waiting workflow has been notified. You may close this tab.'}
@@ -225,78 +271,150 @@ export default function SpecialistPortalPage() {
     Boolean(embedUrl) &&
     portal.canUseVaultBlindFill !== false;
 
-  const remainingSec = Math.max(0, Math.floor((new Date(portal.expiresAt).getTime() - nowMs) / 1000));
-  const remMins = Math.floor(remainingSec / 60);
-  const remSecs = remainingSec % 60;
   const totpCycleRemaining = 30 - (Math.floor(nowMs / 1000) % 30);
+  const currentStep = embedUrl ? 2 : 1;
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--tx)]">
-      <header className="border-b border-[var(--ln)] bg-[var(--s1)] px-4 py-3">
+      {/* Branded Workspace Header */}
+      <header className="border-b border-[var(--ln)] bg-[var(--s1)] px-4 sm:px-6 py-3">
         <div className="mx-auto max-w-7xl flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="h-8 w-8 rounded-md border border-[var(--ln2)] bg-[var(--s2)] flex items-center justify-center shrink-0">
+            <div className="h-9 w-9 rounded-md border border-[var(--ln2)] bg-[var(--s2)] flex items-center justify-center shrink-0">
               <Shield className="h-4 w-4 text-[var(--ac)]" />
             </div>
             <div className="min-w-0">
-              <div className="text-sm font-semibold truncate">{portal.summary}</div>
-              <div className="flex items-center gap-2 text-[11px] text-[var(--tx3)] tabular-nums">
-                <span>Spend cap: {formatCents(portal.maxSpendCents)}</span>
-                <span className="inline-flex items-center gap-1">
-                  <Clock className="h-3 w-3" />
-                  {remainingSec > 0
-                    ? `Expires in ${remMins}m ${String(remSecs).padStart(2, '0')}s`
-                    : 'Expired'}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-[var(--tx2)]">
+                  {portal.workspaceName || 'Secure Handoff Portal'}
                 </span>
+                <Badge tone="neutral">{formatKindLabel(portal.kind)}</Badge>
+                {portal.trustTier ? (
+                  <Badge tone="accent">{formatTrustTierLabel(portal.trustTier)}</Badge>
+                ) : null}
               </div>
+              <div className="text-sm font-semibold truncate mt-0.5">{portal.summary}</div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={escalateToOwner} disabled={busy}>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="hidden sm:flex items-center gap-2 text-[11px] text-[var(--tx2)] tabular-nums mr-1">
+              <Badge tone="neutral">Cap: {formatCentsUsd(portal.maxSpendCents)}</Badge>
+              <Badge tone="neutral">
+                <Clock className="h-3 w-3" />
+                {formatCountdown(portal.expiresAt, nowMs)}
+              </Badge>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setConfirmEscalateOpen(true)}
+              disabled={busy}
+            >
               <AlertTriangle className="h-3.5 w-3.5" />
-              Escalate to owner
+              Escalate to {portal.ownerDisplayName || 'owner'}
             </Button>
             <Button variant="primary" size="sm" onClick={handBackToAi} disabled={busy}>
               <CheckCircle2 className="h-4 w-4" />
               Hand back to AI
             </Button>
+            <Button variant="ghost" size="sm" onClick={toggleTheme} aria-label="Toggle theme" className="px-2">
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-7xl flex-1 p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Panel className="lg:col-span-8 p-4 flex flex-col gap-3 min-h-[480px]">
-          <div className="flex items-center justify-between gap-2">
+      {/* 3-Step Visual Progress Rail */}
+      <div className="border-b border-[var(--ln)] bg-[var(--bg)] px-4 sm:px-6 py-2.5">
+        <div className="mx-auto max-w-7xl flex flex-wrap items-center gap-4 text-xs">
+          {[
+            { step: 1, label: '1. Review brief' },
+            { step: 2, label: '2. Connect isolated screen' },
+            { step: 3, label: '3. Hand back to AI' },
+          ].map((item) => (
+            <div
+              key={item.step}
+              className={clsx(
+                'inline-flex items-center gap-1.5 font-medium',
+                item.step <= currentStep ? 'text-[var(--tx)]' : 'text-[var(--tx3)]',
+              )}
+            >
+              <span
+                className={clsx(
+                  'h-2 w-2 rounded-full',
+                  item.step < currentStep
+                    ? 'bg-[var(--good)]'
+                    : item.step === currentStep
+                      ? 'bg-[var(--ac)]'
+                      : 'bg-[var(--ln2)]',
+                )}
+              />
+              {item.label}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <Panel
+          className={clsx(
+            'lg:col-span-8 p-4 flex flex-col gap-3 min-h-[480px]',
+            fullscreenScreen && 'fixed inset-4 z-50 lg:col-span-12 shadow-2xl',
+          )}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-medium">
               <Monitor className="h-4 w-4 text-[var(--ac)]" />
-              Isolated remote screen ({portal.remoteMode})
+              <span>{formatRemoteModeLabel(portal.remoteMode)}</span>
+              {portal.targetDomain ? <Badge tone="neutral">{portal.targetDomain}</Badge> : null}
             </div>
-            {portal.remoteMode === 'managed_novnc_proxy' ? (
-              <Button
-                size="sm"
-                variant={embedUrl ? 'secondary' : 'primary'}
-                onClick={attachManagedSession}
-                disabled={busy}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {embedUrl ? 'Reconnect session' : 'Connect to noVNC session'}
-              </Button>
-            ) : null}
+            <div className="flex items-center gap-2">
+              {embedUrl ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setFullscreenScreen((v) => !v)}
+                >
+                  {fullscreenScreen ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      Exit fullscreen
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      Fullscreen
+                    </>
+                  )}
+                </Button>
+              ) : null}
+              {portal.remoteMode === 'managed_novnc_proxy' ? (
+                <Button
+                  size="sm"
+                  variant={embedUrl ? 'secondary' : 'primary'}
+                  onClick={attachManagedSession}
+                  disabled={busy}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {embedUrl ? 'Reconnect screen' : 'Connect to screen'}
+                </Button>
+              ) : null}
+            </div>
           </div>
 
-          {portal.details ? (
-            <div className="rounded border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs text-[var(--tx2)] whitespace-pre-wrap">
+          {portal.details && !fullscreenScreen ? (
+            <div className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs text-[var(--tx2)] whitespace-pre-wrap leading-relaxed">
               {portal.details}
             </div>
           ) : null}
 
           {portal.remoteMode === 'external_link' ? (
             portal.externalUrl ? (
-              <div className="flex-1 flex flex-col items-center justify-center rounded border border-[var(--ln)] bg-[var(--bg)] p-8 text-center gap-3">
-                <p className="text-xs text-[var(--tx2)] max-w-md">
+              <div className="flex-1 flex flex-col items-center justify-center rounded-md border border-[var(--ln)] bg-[var(--bg)] p-8 text-center gap-3">
+                <p className="text-xs text-[var(--tx2)] max-w-md leading-relaxed">
                   This task uses an operator-configured external remote connection. Open it below,
-                  complete the step, then click Hand back to AI above.
+                  complete the step, then click Hand back to AI.
                 </p>
                 <a
                   href={portal.externalUrl}
@@ -309,43 +427,51 @@ export default function SpecialistPortalPage() {
                 </a>
               </div>
             ) : (
-              <div className="flex-1 flex items-center justify-center rounded border border-dashed border-[var(--ln2)] bg-[var(--bg)] p-8 text-center text-xs text-[var(--tx3)]">
-                Unmanaged external remote links are restricted by workspace policy for this trust tier.
+              <div className="flex-1 flex items-center justify-center rounded-md border border-dashed border-[var(--ln2)] bg-[var(--bg)] p-8 text-center text-xs text-[var(--tx3)]">
+                Unmanaged external remote links are restricted by workspace policy for this trust
+                tier.
               </div>
             )
           ) : embedUrl ? (
-            <div className="flex-1 flex flex-col rounded border border-[var(--ln2)] bg-[var(--bg)] overflow-hidden min-h-[440px]">
+            <div className="flex-1 flex flex-col rounded-md border border-[var(--ln2)] bg-[var(--bg)] overflow-hidden min-h-[440px]">
               <iframe
                 key={embedUrl}
                 src={embedUrl}
-                title="Isolated noVNC screen"
+                title="Isolated browser stream"
                 className="w-full flex-1 min-h-[440px] border-0 bg-[var(--bg)]"
                 allow="clipboard-write"
               />
             </div>
           ) : (
-            <div className="flex-1 flex items-center justify-center rounded border border-dashed border-[var(--ln2)] bg-[var(--bg)] text-xs text-[var(--tx3)]">
-              Click Connect to noVNC session above to open the scoped browser viewport.
+            <div className="flex-1 flex flex-col items-center justify-center rounded-md border border-dashed border-[var(--ln2)] bg-[var(--bg)] p-8 text-center gap-3">
+              <Monitor className="h-6 w-6 text-[var(--tx3)]" />
+              <div className="text-xs text-[var(--tx2)] max-w-sm leading-relaxed">
+                Click Connect to screen above to open the scoped, revocable browser viewport. Your
+                session ends automatically on handback.
+              </div>
+              <Button size="sm" variant="primary" onClick={attachManagedSession} disabled={busy}>
+                Connect to screen
+              </Button>
             </div>
           )}
         </Panel>
 
-        <Panel className="lg:col-span-4 p-4 flex flex-col gap-4">
+        <Panel className="lg:col-span-4 p-4 flex flex-col gap-4 self-start">
           {portal.loginProvider === 'google' ? (
             <div className="rounded-md border border-[var(--ac)] bg-[var(--bg)] p-3 text-xs">
               <div className="font-semibold text-[var(--tx)] mb-1">Guided Google Sign-In</div>
               <ol className="list-decimal pl-4 space-y-1 text-[var(--tx2)]">
-                <li>Connect to the noVNC session and focus the Google email input.</li>
+                <li>Connect to the screen and focus the Google email field.</li>
                 <li>Click Inject username, press Next, focus password, and click Inject password.</li>
-                <li>If 2FA appears, click Inject live TOTP or Inject email OTP.</li>
-                <li>Confirm session is signed in, then click Hand back to AI.</li>
+                <li>If 2FA appears, click Inject TOTP or Inject email OTP.</li>
+                <li>Confirm sign-in succeeded, then click Hand back to AI.</li>
               </ol>
             </div>
           ) : null}
 
           {portal.remoteMode === 'managed_novnc_proxy' && portal.canUseVaultBlindFill !== false ? (
             <div className="flex flex-col gap-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold flex items-center gap-1.5">
                   <KeyRound className="h-3.5 w-3.5 text-[var(--ac)]" />
                   Zero-knowledge Blind-Fill
@@ -355,13 +481,13 @@ export default function SpecialistPortalPage() {
 
               {!embedUrl ? (
                 <div className="text-[11px] text-[var(--tx3)]">
-                  Connect to the noVNC session first to enable server-side Blind-Fill typing.
+                  Connect to the screen first to enable server-side Blind-Fill typing.
                 </div>
               ) : null}
 
               {portal.permittedVaultItems.length > 0 ? (
                 <>
-                  <Field label="Account">
+                  <Field label="Scoped account">
                     <Select
                       value={selectedVaultItem}
                       onChange={(e) => setSelectedVaultItem(e.target.value)}
@@ -394,7 +520,7 @@ export default function SpecialistPortalPage() {
                       onClick={() => blindFill('totp')}
                     >
                       <Smartphone className="h-3.5 w-3.5" />
-                      <span className="tabular-nums">Inject TOTP ({totpCycleRemaining}s)</span>
+                      <span className="tabular-nums">TOTP ({totpCycleRemaining}s)</span>
                     </Button>
                     <Button
                       size="sm"
@@ -402,7 +528,7 @@ export default function SpecialistPortalPage() {
                       onClick={() => blindFill('email_otp')}
                     >
                       <Mail className="h-3.5 w-3.5" />
-                      Inject email OTP
+                      Email OTP
                     </Button>
                   </div>
                 </>
@@ -417,13 +543,13 @@ export default function SpecialistPortalPage() {
                     onClick={() => blindFill('email_otp')}
                   >
                     <Mail className="h-3.5 w-3.5" />
-                    Fetch and inject email OTP
+                    Fetch & inject email OTP
                   </Button>
                 </div>
               )}
             </div>
           ) : (
-            <div className="rounded border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs text-[var(--tx3)]">
+            <div className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs text-[var(--tx3)]">
               Vault Blind-Fill is disabled for this session or trust tier.
             </div>
           )}
@@ -437,11 +563,12 @@ export default function SpecialistPortalPage() {
                     key={opt.id}
                     type="button"
                     onClick={() => setChosenOption(opt.id)}
-                    className={`p-2 rounded border text-left text-xs cursor-pointer ${
+                    className={clsx(
+                      'p-2.5 rounded-md border text-left text-xs cursor-pointer transition-colors',
                       chosenOption === opt.id
                         ? 'border-[var(--ac)] bg-[var(--s2)]'
-                        : 'border-[var(--ln)] bg-[var(--bg)] hover:bg-[var(--s2)]'
-                    }`}
+                        : 'border-[var(--ln)] bg-[var(--bg)] hover:bg-[var(--s2)]',
+                    )}
                   >
                     <div className="font-medium text-[var(--tx)]">{opt.label}</div>
                     {opt.description ? (
@@ -453,7 +580,7 @@ export default function SpecialistPortalPage() {
             </div>
           ) : null}
 
-          <div className="pt-3 border-t border-[var(--ln)] flex flex-col gap-2.5">
+          <div className="pt-3 border-t border-[var(--ln)] flex flex-col gap-3">
             <Field label="Outcome">
               <Select
                 value={directiveType}
@@ -471,17 +598,23 @@ export default function SpecialistPortalPage() {
                 <option value="terminate_task">Cannot complete, stop task</option>
               </Select>
             </Field>
+
             {portal.maxSpendCents > 0 ? (
-              <Field label="Reported spend (cents)">
+              <Field
+                label="Reported spend (USD)"
+                hint={`Within authorized limit of ${formatCentsUsd(portal.maxSpendCents)}.`}
+              >
                 <Input
                   type="number"
-                  min={0}
+                  step="0.01"
+                  min="0"
                   className="tabular-nums"
-                  value={reportedSpendCents}
-                  onChange={(e) => setReportedSpendCents(e.target.value)}
+                  value={reportedSpendDollars}
+                  onChange={(e) => setReportedSpendDollars(e.target.value)}
                 />
               </Field>
             ) : null}
+
             <Field label="Handback note">
               <TextArea
                 rows={3}
@@ -490,25 +623,76 @@ export default function SpecialistPortalPage() {
                 placeholder="Describe what you completed so the waiting workflow can continue smoothly."
               />
             </Field>
+
+            {/* Optional Structured Deliverables */}
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-[var(--tx2)]">
+                  Structured outputs (optional)
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setDeliverables((prev) => [...prev, { key: '', value: '' }])}
+                  className="h-7 px-2"
+                >
+                  <Plus className="h-3 w-3" />
+                  Add field
+                </Button>
+              </div>
+              {deliverables.map((pair, idx) => (
+                <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+                  <Input
+                    placeholder="Key (e.g. order_id)"
+                    value={pair.key}
+                    onChange={(e) =>
+                      setDeliverables((prev) =>
+                        prev.map((p, i) => (i === idx ? { ...p, key: e.target.value } : p)),
+                      )
+                    }
+                    className="col-span-5 h-8 text-xs"
+                  />
+                  <Input
+                    placeholder="Value"
+                    value={pair.value}
+                    onChange={(e) =>
+                      setDeliverables((prev) =>
+                        prev.map((p, i) => (i === idx ? { ...p, value: e.target.value } : p)),
+                      )
+                    }
+                    className="col-span-6 h-8 text-xs"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Remove output field"
+                    onClick={() => setDeliverables((prev) => prev.filter((_, i) => i !== idx))}
+                    className="col-span-1 flex justify-center text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
             <Button variant="primary" onClick={handBackToAi} disabled={busy}>
               <CheckCircle2 className="h-4 w-4" />
               Hand back to AI
             </Button>
           </div>
-
-          {statusMsg ? (
-            <div
-              className={`rounded border p-2.5 text-xs ${
-                statusMsg.tone === 'bad'
-                  ? 'border-[var(--bad)] bg-[color-mix(in_srgb,var(--bad)_10%,transparent)] text-[var(--bad)]'
-                  : 'border-[var(--ln2)] bg-[var(--bg)] text-[var(--tx2)]'
-              }`}
-            >
-              {statusMsg.text}
-            </div>
-          ) : null}
         </Panel>
       </main>
+
+      <ConfirmDialog
+        open={confirmEscalateOpen}
+        onClose={() => setConfirmEscalateOpen(false)}
+        onConfirm={() => void escalateToOwner()}
+        title={`Escalate task to ${portal.ownerDisplayName || 'owner'}?`}
+        description="This immediately closes your remote screen link and alerts the workspace owner to take over."
+        confirmLabel="Escalate now"
+        danger={false}
+        busy={busy}
+      />
     </div>
   );
 }

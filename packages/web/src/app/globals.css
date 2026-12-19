@@ -59,3 +59,17 @@ pre,
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ln2);
+  border-radius: 9999px;
+}

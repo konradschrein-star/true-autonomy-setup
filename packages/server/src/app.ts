@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import {
   agentApiKeys,
   auditLog,
@@ -41,9 +42,10 @@ import {
   type VaultAdapter,
   type VerificationInboxAdapter,
 } from '@true-autonomy/core';
-import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
+import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import {
   createLiveChannelDispatcher,
@@ -254,7 +256,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
   }
 
   // ===========================================================================
-  // Health Check
+  // Health Check & Public Deployment Mode
   // ===========================================================================
   app.get('/health', (c) =>
     c.json({
@@ -264,6 +266,15 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       timestamp: now().toISOString(),
     }),
   );
+
+  app.get('/v1/auth/mode', async (c) => {
+    let signupEnabled = true;
+    if (deploymentMode === 'self_hosted') {
+      const existing = await db.select({ id: tenants.id }).from(tenants).limit(1);
+      signupEnabled = existing.length === 0;
+    }
+    return c.json({ deploymentMode, signupEnabled });
+  });
 
   // ===========================================================================
   // Multi-Tenant Cockpit Auth (Signup / Login / Me)
@@ -434,6 +445,24 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       .limit(1);
     if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
 
+    const [user] = await db
+      .select({ id: users.id, email: users.email, displayName: users.displayName })
+      .from(users)
+      .where(eq(users.id, sess.userId))
+      .limit(1);
+
+    const workspaceRows = await db
+      .select({
+        tenantId: tenants.id,
+        slug: tenants.slug,
+        name: tenants.name,
+        ownerDisplayName: tenants.ownerDisplayName,
+        role: tenantMemberships.role,
+      })
+      .from(tenantMemberships)
+      .innerJoin(tenants, eq(tenants.id, tenantMemberships.tenantId))
+      .where(eq(tenantMemberships.userId, sess.userId));
+
     const openRows = await db
       .select({ status: escalations.status })
       .from(escalations)
@@ -454,6 +483,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
 
     return c.json({
       session: sess,
+      deploymentMode,
+      user: user ?? { id: sess.userId, email: sess.email, displayName: sess.email },
       tenant: {
         id: tenant.id,
         slug: tenant.slug,
@@ -463,11 +494,152 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         killSwitchReason: tenant.killSwitchReason,
         offHoursConfig: tenant.offHoursConfig,
       },
+      workspaces: workspaceRows,
       stats: {
         openEscalations: openRows.length,
         awaitingOwner,
         activeRemoteSessions: noVncProxy.activeSessionCount(sess.tenantId),
         offHoursActive: isWithinOffHours(tenant.offHoursConfig, now()),
+      },
+    });
+  });
+
+  app.patch('/v1/auth/profile', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const schema = z.object({ displayName: z.string().min(1).max(100) });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    await db
+      .update(users)
+      .set({ displayName: parsed.data.displayName.trim() })
+      .where(eq(users.id, auth.sess.userId));
+    return c.json({ ok: true, displayName: parsed.data.displayName.trim() });
+  });
+
+  app.patch('/v1/auth/password', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const schema = z.object({
+      currentPassword: z.string().min(1),
+      newPassword: z.string().min(8).max(128),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [user] = await db.select().from(users).where(eq(users.id, auth.sess.userId)).limit(1);
+    if (!user || !verifyPassword(parsed.data.currentPassword, user.passwordHash)) {
+      return c.json({ error: 'Current password is incorrect.' }, 401);
+    }
+
+    await db
+      .update(users)
+      .set({ passwordHash: hashPassword(parsed.data.newPassword) })
+      .where(eq(users.id, user.id));
+    return c.json({ ok: true });
+  });
+
+  app.post('/v1/auth/workspaces', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    if (deploymentMode === 'self_hosted') {
+      return c.json({ error: 'Additional workspaces are disabled in self_hosted mode.' }, 403);
+    }
+
+    const schema = z.object({
+      workspaceName: z.string().min(2).max(100),
+      ownerDisplayName: z.string().min(1).max(64).default('Owner'),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const slugBase = parsed.data.workspaceName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+    const slug = `${slugBase || 'workspace'}-${generateToken(4).toLowerCase()}`;
+
+    const tenant = await engine.createTenant({
+      slug,
+      name: parsed.data.workspaceName.trim(),
+      ownerDisplayName: parsed.data.ownerDisplayName.trim(),
+      planTier: 'starter',
+    });
+
+    await db.insert(tenantMemberships).values({
+      tenantId: tenant.id,
+      userId: auth.sess.userId,
+      role: 'owner',
+    });
+
+    const token = signCockpitSession(
+      {
+        userId: auth.sess.userId,
+        tenantId: tenant.id,
+        email: auth.sess.email,
+        role: 'owner',
+      },
+      sessionSecret,
+    );
+
+    return c.json(
+      {
+        token,
+        tenant: {
+          id: tenant.id,
+          slug: tenant.slug,
+          name: tenant.name,
+          ownerDisplayName: tenant.ownerDisplayName,
+        },
+      },
+      201,
+    );
+  });
+
+  app.post('/v1/auth/switch-workspace', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const schema = z.object({ tenantId: z.string().uuid() });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [membership] = await db
+      .select()
+      .from(tenantMemberships)
+      .where(
+        and(
+          eq(tenantMemberships.userId, auth.sess.userId),
+          eq(tenantMemberships.tenantId, parsed.data.tenantId),
+        ),
+      )
+      .limit(1);
+    if (!membership) return c.json({ error: 'Not a member of this workspace.' }, 403);
+
+    const [tenant] = await db
+      .select()
+      .from(tenants)
+      .where(eq(tenants.id, parsed.data.tenantId))
+      .limit(1);
+    if (!tenant) return c.json({ error: 'Workspace not found.' }, 404);
+
+    const token = signCockpitSession(
+      {
+        userId: auth.sess.userId,
+        tenantId: tenant.id,
+        email: auth.sess.email,
+        role: membership.role as 'owner' | 'core_ops',
+      },
+      sessionSecret,
+    );
+
+    return c.json({
+      token,
+      tenant: {
+        id: tenant.id,
+        slug: tenant.slug,
+        name: tenant.name,
+        ownerDisplayName: tenant.ownerDisplayName,
       },
     });
   });
@@ -557,7 +729,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     if (res.revokedSessionIds.length > 0) {
       noVncProxy.revokeSessions(res.revokedSessionIds, 'cancelled_by_worker');
     }
-    coordinator.notifyStateChanged(idParsed.data);
+    coordinator.notifyStateChanged(idParsed.data, auth.tenant.id);
     return c.json(res.reply);
   });
 
@@ -795,7 +967,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         if (res.revokedSessionIds.length > 0) {
           noVncProxy.revokeSessions(res.revokedSessionIds, 'cancelled_by_worker');
         }
-        coordinator.notifyStateChanged(idParsed.data);
+        coordinator.notifyStateChanged(idParsed.data, auth.tenant.id);
         return c.json({
           jsonrpc: '2.0',
           id: rpc.id ?? null,
@@ -899,6 +1071,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     return c.json({
       sessionId: session.id,
       escalationId: escalation.id,
+      workspaceName: tenant.name,
+      ownerDisplayName: tenant.ownerDisplayName,
       kind: escalation.kind,
       urgency: escalation.urgency,
       summary: escalation.summary,
@@ -1038,6 +1212,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     message: z.string().min(1).max(3000),
     chosenOption: z.string().optional(),
     reportedSpendCents: z.number().int().min(0).default(0),
+    data: z.record(z.unknown()).optional(),
   });
 
   app.post('/v1/portal/:portalToken/handback', async (c) => {
@@ -1286,6 +1461,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         if (esc) coordinator.notifyResolved(esc, tenant.ownerDisplayName);
       }
     }
+    coordinator.emitTenantEvent(sess.tenantId, 'kill_switch.changed', { active: true });
 
     return c.json({ ok: true, ...res });
   });
@@ -1295,7 +1471,329 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     if (!auth.ok) return auth.response;
     const sess = auth.sess;
     await engine.disarmKillSwitch(sess.tenantId, sess.userId);
+    coordinator.emitTenantEvent(sess.tenantId, 'kill_switch.changed', { active: false });
     return c.json({ ok: true, killSwitchActive: false });
+  });
+
+  // Real-time Server-Sent Events stream for Cockpit live updates
+  app.get('/v1/cockpit/events', async (c) => {
+    const rawTok = bearerToken(c.req.header('authorization')) ?? c.req.query('token') ?? null;
+    if (!rawTok) return c.json({ error: 'Unauthorized' }, 401);
+    const decoded = verifyCockpitSession(rawTok, sessionSecret);
+    if (!decoded) return c.json({ error: 'Unauthorized' }, 401);
+
+    const [membership] = await db
+      .select({ role: tenantMemberships.role })
+      .from(tenantMemberships)
+      .where(
+        and(
+          eq(tenantMemberships.tenantId, decoded.tenantId),
+          eq(tenantMemberships.userId, decoded.userId),
+        ),
+      )
+      .limit(1);
+    if (!membership) return c.json({ error: 'Unauthorized' }, 401);
+
+    c.header('Cache-Control', 'no-cache, no-transform');
+    c.header('X-Accel-Buffering', 'no');
+
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      const unsubscribe = coordinator.subscribeTenantEvents(decoded.tenantId, (event) => {
+        if (closed) return;
+        const eventType = typeof event.type === 'string' ? event.type : 'update';
+        void stream
+          .writeSSE({
+            event: eventType,
+            data: JSON.stringify(event),
+          })
+          .catch(() => {
+            closed = true;
+          });
+      });
+
+      stream.onAbort(() => {
+        closed = true;
+        unsubscribe();
+      });
+
+      await stream.writeSSE({
+        event: 'connected',
+        data: JSON.stringify({ tenantId: decoded.tenantId, timestamp: now().toISOString() }),
+      });
+
+      // Keep SSE connection alive with periodic pings while open
+      while (!closed) {
+        await stream.sleep(25_000);
+        if (closed) break;
+        await stream
+          .writeSSE({
+            event: 'ping',
+            data: JSON.stringify({ timestamp: now().toISOString() }),
+          })
+          .catch(() => {
+            closed = true;
+          });
+      }
+      unsubscribe();
+    });
+  });
+
+  // Workspace Analytics, 7-day volume, Spend Guardrails, & Onboarding Readiness
+  app.get('/v1/cockpit/analytics', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const { tenant, settings, spend } = await engine.loadTenantPolicy(sess.tenantId);
+    const allEscs = await engine.listEscalations(sess.tenantId, 500);
+    const [hqCfg] = await db
+      .select({ id: hqAgentConfigs.tenantId, endpointUrl: hqAgentConfigs.endpointUrl })
+      .from(hqAgentConfigs)
+      .where(eq(hqAgentConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    const [vaultCfg] = await db
+      .select({ adapterKind: vaultConfigs.adapterKind, endpointUrl: vaultConfigs.endpointUrl })
+      .from(vaultConfigs)
+      .where(eq(vaultConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    const builtInCount = await db
+      .select({ id: builtInVaultItems.id })
+      .from(builtInVaultItems)
+      .where(eq(builtInVaultItems.tenantId, sess.tenantId))
+      .limit(1);
+    const activeChannels = await db
+      .select({ id: channelConfigs.id })
+      .from(channelConfigs)
+      .where(and(eq(channelConfigs.tenantId, sess.tenantId), eq(channelConfigs.enabled, true)))
+      .limit(1);
+    const activeKeys = await db
+      .select({ id: agentApiKeys.id, label: agentApiKeys.label })
+      .from(agentApiKeys)
+      .where(and(eq(agentApiKeys.tenantId, sess.tenantId), isNull(agentApiKeys.revokedAt)));
+    const nonSimKeys = activeKeys.filter((k) => k.label !== 'cockpit-simulator');
+
+    const openStatuses = new Set([
+      'open',
+      'triaging',
+      'hq_acting',
+      'awaiting_specialist',
+      'awaiting_owner',
+      'awaiting_handback_review',
+    ]);
+    const openCount = allEscs.filter((e) => openStatuses.has(e.status)).length;
+    const awaitingOwnerCount = allEscs.filter((e) => e.status === 'awaiting_owner').length;
+    const awaitingSpecialistCount = allEscs.filter((e) => e.status === 'awaiting_specialist').length;
+    const resolvedEscs = allEscs.filter(
+      (e) => e.status === 'resolved_for_agent' || e.status === 'upheld_refusal',
+    );
+    const hqResolvedCount = resolvedEscs.filter((e) => e.resolvedByTier === 'hq_agent').length;
+    const specialistResolvedCount = resolvedEscs.filter(
+      (e) => e.resolvedByTier === 'specialist',
+    ).length;
+    const ownerResolvedCount = resolvedEscs.filter((e) => e.resolvedByTier === 'owner').length;
+    const hqAutoResolutionPct =
+      resolvedEscs.length > 0 ? Math.round((hqResolvedCount / resolvedEscs.length) * 100) : 0;
+
+    const responseSecs = resolvedEscs
+      .filter((e) => e.resolvedAt)
+      .map((e) => Math.max(0, Math.round((e.resolvedAt!.getTime() - e.createdAt.getTime()) / 1000)))
+      .sort((a, b) => a - b);
+    const medianResponseSeconds =
+      responseSecs.length > 0 ? responseSecs[Math.floor(responseSecs.length / 2)]! : null;
+
+    // 7-day daily buckets (UTC date)
+    const today = now();
+    const dailyMap = new Map<
+      string,
+      { date: string; label: string; total: number; hqAuto: number; human: number }
+    >();
+    const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(today.getTime() - i * 86_400_000);
+      const key = d.toISOString().slice(0, 10);
+      dailyMap.set(key, {
+        date: key,
+        label: weekdayNames[d.getUTCDay()] ?? key.slice(5),
+        total: 0,
+        hqAuto: 0,
+        human: 0,
+      });
+    }
+    for (const esc of allEscs) {
+      const key = esc.createdAt.toISOString().slice(0, 10);
+      const bucket = dailyMap.get(key);
+      if (bucket) {
+        bucket.total += 1;
+        if (esc.resolvedByTier === 'hq_agent') bucket.hqAuto += 1;
+        else if (esc.resolvedByTier === 'specialist' || esc.resolvedByTier === 'owner') {
+          bucket.human += 1;
+        }
+      }
+    }
+
+    const recentEscalations = allEscs.slice(0, 6).map((e) => ({
+      id: e.id,
+      kind: e.kind,
+      urgency: e.urgency,
+      status: e.status,
+      summary: e.summary,
+      assignedTier: e.assignedTier,
+      resolvedByTier: e.resolvedByTier,
+      createdAt: e.createdAt.toISOString(),
+    }));
+
+    return c.json({
+      summary: {
+        totalEscalations: allEscs.length,
+        openEscalations: openCount,
+        awaitingOwner: awaitingOwnerCount,
+        awaitingSpecialist: awaitingSpecialistCount,
+        resolvedEscalations: resolvedEscs.length,
+        hqAutoResolutionPct,
+        medianResponseSeconds,
+        activeRemoteSessions: noVncProxy.activeSessionCount(sess.tenantId),
+        killSwitchActive: tenant.killSwitchActive,
+        offHoursActive: isWithinOffHours(tenant.offHoursConfig, today),
+      },
+      tiers: {
+        hqAgent: hqResolvedCount,
+        specialist: specialistResolvedCount,
+        owner: ownerResolvedCount,
+      },
+      spend24h: {
+        hqSpentCents: spend.hqDailySpentCents,
+        hqCapCents: settings.hqDailySpendCapCents,
+        vaSpentCents: spend.vaDailySpentCents,
+        vaCapCents: settings.vaDailySpendCapCents,
+      },
+      dailyVolume: Array.from(dailyMap.values()),
+      recentEscalations,
+      onboarding: {
+        hasApiKey: nonSimKeys.length > 0,
+        hasAlertChannel: activeChannels.length > 0,
+        hasHqConfigured: Boolean(hqCfg?.endpointUrl),
+        hasVaultConfigured:
+          vaultCfg?.adapterKind === 'bitwarden_serve' || builtInCount.length > 0,
+        hasFirstEscalation: allEscs.length > 0,
+        hasResolvedEscalation: resolvedEscs.length > 0,
+      },
+    });
+  });
+
+  // Live System Diagnostics for self-hosted & cloud operators
+  app.get('/v1/cockpit/diagnostics', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const checks: {
+      id: string;
+      label: string;
+      status: 'ok' | 'warn' | 'error';
+      detail: string;
+    }[] = [];
+
+    // 1. Postgres connectivity
+    try {
+      const t0 = Date.now();
+      await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+      checks.push({
+        id: 'postgres',
+        label: 'PostgreSQL Control Plane',
+        status: 'ok',
+        detail: `Connected (${Date.now() - t0}ms query latency)`,
+      });
+    } catch (err) {
+      checks.push({
+        id: 'postgres',
+        label: 'PostgreSQL Control Plane',
+        status: 'error',
+        detail: err instanceof Error ? err.message : 'Database unreachable',
+      });
+    }
+
+    // 2. noVNC static assets
+    const noVncDir = options.noVncAssetsDir ?? '/usr/share/novnc';
+    const hasNoVnc = existsSync(noVncDir);
+    checks.push({
+      id: 'novnc_assets',
+      label: 'Managed noVNC Browser Assets',
+      status: hasNoVnc ? 'ok' : 'warn',
+      detail: hasNoVnc
+        ? `Ready at ${noVncDir} (${noVncProxy.activeSessionCount(sess.tenantId)} active session(s))`
+        : `Directory ${noVncDir} not found locally; external links still work`,
+    });
+
+    // 3. Vault Broker
+    const [vaultCfg] = await db
+      .select()
+      .from(vaultConfigs)
+      .where(eq(vaultConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    try {
+      const items = await vaultBroker.listPermittedItems(sess.tenantId, 'owner');
+      checks.push({
+        id: 'vault',
+        label: 'Credential Vault Broker',
+        status: 'ok',
+        detail: `${vaultCfg?.adapterKind === 'bitwarden_serve' ? 'Bitwarden live bridge' : 'Built-in Vault'} (${items.length} permitted login(s), payment cards hard-blocked)`,
+      });
+    } catch (err) {
+      checks.push({
+        id: 'vault',
+        label: 'Credential Vault Broker',
+        status: 'warn',
+        detail: err instanceof Error ? err.message : 'Vault adapter unreachable',
+      });
+    }
+
+    // 4. HQ Supervisor
+    const [hqCfg] = await db
+      .select()
+      .from(hqAgentConfigs)
+      .where(eq(hqAgentConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    checks.push({
+      id: 'hq_supervisor',
+      label: 'Tier 1 HQ Supervisor',
+      status: hqCfg?.endpointUrl ? 'ok' : 'warn',
+      detail: hqCfg?.endpointUrl
+        ? `${hqCfg.adapterKind === 'external_runner' ? 'Self-hosted runner' : hqCfg.provider} (${hqCfg.modelName || 'custom endpoint'})`
+        : 'Not configured; escalations route directly to Tier 2/3',
+    });
+
+    // 5. Alert Channels
+    const chRows = await db
+      .select({ kind: channelConfigs.kind, enabled: channelConfigs.enabled })
+      .from(channelConfigs)
+      .where(and(eq(channelConfigs.tenantId, sess.tenantId), eq(channelConfigs.enabled, true)));
+    const kinds = Array.from(new Set(chRows.map((r) => r.kind)));
+    checks.push({
+      id: 'channels',
+      label: 'Owner Alert Channels',
+      status: chRows.length > 0 ? 'ok' : 'warn',
+      detail:
+        chRows.length > 0
+          ? `${chRows.length} active channel(s): ${kinds.join(', ')}`
+          : 'No alert channel configured yet (Telegram, Bark, Resend, or Webhook)',
+    });
+
+    // 6. Security & Deployment Mode
+    checks.push({
+      id: 'deployment',
+      label: 'Deployment & Isolation Mode',
+      status: 'ok',
+      detail: `Mode: ${deploymentMode} | Local Vault Bridge: ${allowLocalVaultBridge ? 'enabled' : 'disabled'}`,
+    });
+
+    return c.json({
+      ok: checks.every((ch) => ch.status !== 'error'),
+      timestamp: now().toISOString(),
+      deploymentMode,
+      activeRemoteSessions: noVncProxy.activeSessionCount(sess.tenantId),
+      checks,
+    });
   });
 
   app.get('/v1/cockpit/escalations', async (c) => {
@@ -1324,6 +1822,35 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
           : null,
       })),
     });
+  });
+
+  // Escalation Event Timeline from append-only audit log
+  app.get('/v1/cockpit/escalations/:id/timeline', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid escalation ID' }, 400);
+
+    const rows = await db
+      .select({
+        seq: auditLog.seq,
+        eventType: auditLog.eventType,
+        actorKind: auditLog.actorKind,
+        actorId: auditLog.actorId,
+        payloadJson: auditLog.payloadJson,
+        createdAt: auditLog.createdAt,
+      })
+      .from(auditLog)
+      .where(
+        and(
+          eq(auditLog.tenantId, auth.sess.tenantId),
+          eq(auditLog.escalationId, idParsed.data),
+        ),
+      )
+      .orderBy(asc(auditLog.seq))
+      .limit(100);
+
+    return c.json({ events: rows });
   });
 
   const OwnerResolveSchema = z.object({
@@ -2580,19 +3107,137 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     return c.json(created, 201);
   });
 
-  // Tamper-Evident Audit Log & Chain Integrity Verifier
+  // Test an Agent API Key's signed callback webhook
+  app.post('/v1/cockpit/api-keys/:id/test-webhook', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid API key ID' }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [keyRow] = await db
+      .select()
+      .from(agentApiKeys)
+      .where(
+        and(
+          eq(agentApiKeys.tenantId, sess.tenantId),
+          eq(agentApiKeys.id, idParsed.data),
+          isNull(agentApiKeys.revokedAt),
+        ),
+      )
+      .limit(1);
+    if (!tenant || !keyRow) return c.json({ error: 'Active API key not found.' }, 404);
+    if (!keyRow.webhookUrl || !keyRow.webhookSecretEnc) {
+      return c.json({ error: 'No callback webhook configured on this API key.' }, 400);
+    }
+
+    try {
+      assertSafeOutboundUrl(keyRow.webhookUrl, {
+        allowPrivateTargets: allowPrivateOutbound,
+        label: 'API key webhookUrl',
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Blocked webhook URL' }, 400);
+    }
+
+    const secret = decryptTenantSecret(keyRow.webhookSecretEnc, tenant.encryptedDek, masterKekHex);
+    const result = await channels.sendSignedWebhook(keyRow.webhookUrl, secret, {
+      event: 'owner_reply.test',
+      api_key_label: keyRow.label,
+      owner_display_name: tenant.ownerDisplayName,
+      timestamp: now().toISOString(),
+    });
+    return c.json(result, result.ok ? 200 : 502);
+  });
+
+  // Tamper-Evident Audit Log, Search/Filter, Export, & Chain Integrity Verifier
   app.get('/v1/cockpit/audit', async (c) => {
     const auth = await authenticateCockpit(c);
     if (!auth.ok) return auth.response;
     const sess = auth.sess;
 
+    const eventTypeFilter = c.req.query('eventType')?.trim() ?? '';
+    const actorKindFilter = c.req.query('actorKind')?.trim() ?? '';
+    const qFilter = c.req.query('q')?.trim().toLowerCase() ?? '';
+    const limitRaw = Number(c.req.query('limit') ?? '200');
+    const limit = Number.isFinite(limitRaw) ? Math.min(500, Math.max(1, Math.floor(limitRaw))) : 200;
+
+    const conditions = [eq(auditLog.tenantId, sess.tenantId)];
+    if (eventTypeFilter) conditions.push(eq(auditLog.eventType, eventTypeFilter));
+    if (actorKindFilter) conditions.push(eq(auditLog.actorKind, actorKindFilter));
+
+    const rows = await db
+      .select()
+      .from(auditLog)
+      .where(and(...conditions))
+      .orderBy(desc(auditLog.seq))
+      .limit(qFilter ? 500 : limit);
+
+    const filtered = qFilter
+      ? rows
+          .filter((r) => {
+            const hay = `${r.eventType} ${r.actorKind} ${r.actorId ?? ''} ${r.escalationId ?? ''} ${JSON.stringify(r.payloadJson ?? {})}`.toLowerCase();
+            return hay.includes(qFilter);
+          })
+          .slice(0, limit)
+      : rows;
+
+    return c.json({ entries: filtered });
+  });
+
+  app.get('/v1/cockpit/audit/export', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const format = c.req.query('format') === 'csv' ? 'csv' : 'json';
     const rows = await db
       .select()
       .from(auditLog)
       .where(eq(auditLog.tenantId, sess.tenantId))
-      .orderBy(desc(auditLog.seq))
-      .limit(200);
-    return c.json({ entries: rows });
+      .orderBy(asc(auditLog.seq))
+      .limit(2000);
+
+    if (format === 'csv') {
+      const escapeCsv = (val: unknown): string => {
+        const str = String(val ?? '');
+        if (/[",\n\r]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+        return str;
+      };
+      const header = [
+        'seq',
+        'created_at',
+        'event_type',
+        'actor_kind',
+        'actor_id',
+        'escalation_id',
+        'entry_hash',
+        'payload_json',
+      ].join(',');
+      const lines = rows.map((r) =>
+        [
+          r.seq,
+          r.createdAt.toISOString(),
+          r.eventType,
+          r.actorKind,
+          r.actorId ?? '',
+          r.escalationId ?? '',
+          r.entryHash,
+          JSON.stringify(r.payloadJson ?? {}),
+        ]
+          .map(escapeCsv)
+          .join(','),
+      );
+      c.header('Content-Type', 'text/csv; charset=utf-8');
+      c.header('Content-Disposition', 'attachment; filename="true-autonomy-audit.csv"');
+      return c.body([header, ...lines].join('\n'));
+    }
+
+    c.header('Content-Type', 'application/json; charset=utf-8');
+    c.header('Content-Disposition', 'attachment; filename="true-autonomy-audit.json"');
+    return c.body(JSON.stringify({ exportedAt: now().toISOString(), entries: rows }, null, 2));
   });
 
   app.post('/v1/cockpit/audit/verify', async (c) => {
@@ -2868,6 +3513,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         const [esc] = await db.select().from(escalations).where(eq(escalations.id, escId)).limit(1);
         if (esc) coordinator.notifyResolved(esc, tenant.ownerDisplayName);
       }
+      coordinator.emitTenantEvent(tenant.id, 'kill_switch.changed', { active: true });
       await channels.sendTelegramText?.(
         tgCfg,
         `<b>KILL SWITCH ARMED</b>\nHalted escalations: ${killed.haltedEscalationIds.length}\nRevoked remote sessions: ${killed.revokedSessionIds.length}`,

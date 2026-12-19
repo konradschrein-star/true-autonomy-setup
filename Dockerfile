@@ -29,4 +29,7 @@ ENV NOVNC_ASSETS_DIR=/usr/share/novnc
 
 EXPOSE 7940 7941
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:7940/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
 CMD ["pnpm", "--filter", "@true-autonomy/server", "start"]

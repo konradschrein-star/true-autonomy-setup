@@ -806,4 +806,225 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     expect(throttled.status).toBe(429);
     expect(throttled.headers.get('retry-after')).toBeTruthy();
   });
+
+  it('supports commercial v0.3 control plane APIs: auth mode, profile/password, workspace switching, analytics, diagnostics, timeline, audit filters/export, webhook test, portal deliverables, and SSE auth', async () => {
+    const localPg = new PGlite();
+    await bootstrapDatabase(localPg);
+    const db = createPgliteDb(localPg);
+    const webhookDeliveries: { url: string; body: unknown }[] = [];
+
+    const runtime = createServerRuntime({
+      db,
+      masterKekHex: generateMasterKekHex(),
+      sessionSecret: 'test-session-secret-with-at-least-32-chars',
+      publicBaseUrl: 'http://localhost:7941',
+      publicApiUrl: 'http://localhost:7940',
+      deploymentMode: 'multi_tenant',
+      channels: {
+        async sendTelegram() {
+          return { ok: true, channel: 'telegram', messageId: '1' };
+        },
+        async sendBark() {
+          return { ok: true, channel: 'bark' };
+        },
+        async sendResendEmail() {
+          return { ok: true, channel: 'resend' };
+        },
+        async sendSignedWebhook(url, _secret, body) {
+          webhookDeliveries.push({ url, body });
+          return { ok: true, channel: 'webhook', status: 200 };
+        },
+      },
+    });
+
+    // 1. Auth mode probe
+    const modeRes = await runtime.app.request('/v1/auth/mode');
+    expect(modeRes.status).toBe(200);
+    const modeJson = (await modeRes.json()) as { deploymentMode: string; signupEnabled: boolean };
+    expect(modeJson.deploymentMode).toBe('multi_tenant');
+    expect(modeJson.signupEnabled).toBe(true);
+
+    // 2. Signup primary workspace
+    const signupRes = await runtime.app.request('/v1/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'founder@commercial.test',
+        password: 'InitialPassword!1',
+        displayName: 'Founder One',
+        workspaceName: 'Primary Ops',
+        ownerDisplayName: 'Alex',
+      }),
+    });
+    expect(signupRes.status).toBe(201);
+    const { token: tok1, tenant: tenant1 } = (await signupRes.json()) as {
+      token: string;
+      tenant: { id: string; name: string };
+    };
+
+    // 3. Profile & Password update
+    const profRes = await runtime.app.request('/v1/auth/profile', {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tok1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Alex Founder' }),
+    });
+    expect(profRes.status).toBe(200);
+
+    const pwRes = await runtime.app.request('/v1/auth/password', {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tok1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currentPassword: 'InitialPassword!1',
+        newPassword: 'RotatedPassword!2',
+      }),
+    });
+    expect(pwRes.status).toBe(200);
+
+    const loginRotated = await runtime.app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'founder@commercial.test', password: 'RotatedPassword!2' }),
+    });
+    expect(loginRotated.status).toBe(200);
+
+    // 4. Create second workspace & switch back to primary
+    const ws2Res = await runtime.app.request('/v1/auth/workspaces', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceName: 'Client Beta', ownerDisplayName: 'Ops Lead' }),
+    });
+    expect(ws2Res.status).toBe(201);
+    const { token: tok2 } = (await ws2Res.json()) as { token: string };
+
+    const me2 = (await (
+      await runtime.app.request('/v1/auth/me', { headers: { Authorization: `Bearer ${tok2}` } })
+    ).json()) as { workspaces: { tenantId: string }[]; user: { displayName: string } };
+    expect(me2.workspaces.length).toBe(2);
+    expect(me2.user.displayName).toBe('Alex Founder');
+
+    const switchBack = await runtime.app.request('/v1/auth/switch-workspace', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok2}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tenantId: tenant1.id }),
+    });
+    expect(switchBack.status).toBe(200);
+
+    // 5. Mint API key with callback webhook & test it
+    const keyRes = await runtime.app.request('/v1/cockpit/api-keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: 'prod-worker',
+        webhookUrl: 'https://hooks.example.com/owner-reply',
+        webhookSecret: 'super-secret-webhook-signing-key',
+      }),
+    });
+    expect(keyRes.status).toBe(201);
+    const { id: keyId } = (await keyRes.json()) as { id: string; plaintextKey: string };
+
+    const testHookRes = await runtime.app.request(`/v1/cockpit/api-keys/${keyId}/test-webhook`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok1}` },
+    });
+    expect(testHookRes.status).toBe(200);
+    expect(webhookDeliveries.length).toBe(1);
+    expect(webhookDeliveries[0]?.url).toBe('https://hooks.example.com/owner-reply');
+
+    // 6. Simulate escalation, verify Portal workspaceName & structured deliverable data handback
+    const simRes = await runtime.app.request('/v1/cockpit/simulate', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'human_task',
+        urgency: 'high',
+        summary: 'Solve invoice portal CAPTCHA and capture confirmation code',
+        includeMockSession: true,
+      }),
+    });
+    expect(simRes.status).toBe(201);
+    const { escalationId, portalUrl } = (await simRes.json()) as {
+      escalationId: string;
+      portalUrl: string;
+    };
+    const portalToken = portalUrl.split('/portal/')[1]!;
+
+    const portalMetaRes = await runtime.app.request(`/v1/portal/${portalToken}`);
+    expect(portalMetaRes.status).toBe(200);
+    const portalMeta = (await portalMetaRes.json()) as {
+      workspaceName: string;
+      ownerDisplayName: string;
+    };
+    expect(portalMeta.workspaceName).toBe('Primary Ops');
+    expect(portalMeta.ownerDisplayName).toBe('Alex');
+
+    const hbRes = await runtime.app.request(`/v1/portal/${portalToken}/handback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        directiveType: 'handled_externally_resume',
+        message: 'Solved CAPTCHA and recorded invoice reference.',
+        data: { invoice_ref: 'INV-2026-991' },
+      }),
+    });
+    expect(hbRes.status).toBe(200);
+
+    // 7. Escalation timeline, Analytics, Diagnostics, Audit filtering & CSV/JSON export
+    const tlRes = await runtime.app.request(`/v1/cockpit/escalations/${escalationId}/timeline`, {
+      headers: { Authorization: `Bearer ${tok1}` },
+    });
+    expect(tlRes.status).toBe(200);
+    const tlJson = (await tlRes.json()) as { events: { eventType: string }[] };
+    expect(tlJson.events.length).toBeGreaterThanOrEqual(2);
+
+    const analyticsRes = await runtime.app.request('/v1/cockpit/analytics', {
+      headers: { Authorization: `Bearer ${tok1}` },
+    });
+    expect(analyticsRes.status).toBe(200);
+    const analytics = (await analyticsRes.json()) as {
+      summary: { totalEscalations: number };
+      dailyVolume: unknown[];
+      onboarding: { hasApiKey: boolean; hasFirstEscalation: boolean };
+    };
+    expect(analytics.summary.totalEscalations).toBeGreaterThanOrEqual(1);
+    expect(analytics.dailyVolume.length).toBe(7);
+    expect(analytics.onboarding.hasApiKey).toBe(true);
+    expect(analytics.onboarding.hasFirstEscalation).toBe(true);
+
+    const diagRes = await runtime.app.request('/v1/cockpit/diagnostics', {
+      headers: { Authorization: `Bearer ${tok1}` },
+    });
+    expect(diagRes.status).toBe(200);
+    const diag = (await diagRes.json()) as { ok: boolean; checks: { id: string }[] };
+    expect(diag.ok).toBe(true);
+    expect(diag.checks.some((ch) => ch.id === 'postgres')).toBe(true);
+
+    const filteredAuditRes = await runtime.app.request(
+      '/v1/cockpit/audit?actorKind=policy_gate&q=escalation.created',
+      { headers: { Authorization: `Bearer ${tok1}` } },
+    );
+    expect(filteredAuditRes.status).toBe(200);
+    const filteredAudit = (await filteredAuditRes.json()) as { entries: { eventType: string }[] };
+    expect(filteredAudit.entries.length).toBeGreaterThanOrEqual(1);
+
+    const csvRes = await runtime.app.request('/v1/cockpit/audit/export?format=csv', {
+      headers: { Authorization: `Bearer ${tok1}` },
+    });
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.headers.get('content-type')).toContain('text/csv');
+    const csvText = await csvRes.text();
+    expect(csvText).toContain('seq,created_at,event_type,actor_kind');
+
+    const jsonExpRes = await runtime.app.request('/v1/cockpit/audit/export?format=json', {
+      headers: { Authorization: `Bearer ${tok1}` },
+    });
+    expect(jsonExpRes.status).toBe(200);
+    const jsonExp = (await jsonExpRes.json()) as { entries: unknown[] };
+    expect(jsonExp.entries.length).toBeGreaterThanOrEqual(1);
+
+    // 8. SSE endpoint enforces auth fail-closed
+    const unauthSse = await runtime.app.request('/v1/cockpit/events');
+    expect(unauthSse.status).toBe(401);
+
+    await localPg.close();
+  });
 });
