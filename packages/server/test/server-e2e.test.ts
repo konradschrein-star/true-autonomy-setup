@@ -1027,4 +1027,184 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
 
     await localPg.close();
   });
+
+  it('supports ergonomic team profiles, live preset preview, one-click Just Act (Full Autonomy) fast-path auto-resolution, and preserves hard safety rails', async () => {
+    const localPg = new PGlite();
+    await bootstrapDatabase(localPg);
+    const db = createPgliteDb(localPg);
+
+    const runtime = createServerRuntime({
+      db,
+      masterKekHex: generateMasterKekHex(),
+      sessionSecret: 'test-session-secret-with-at-least-32-chars',
+      publicBaseUrl: 'http://localhost:7941',
+      publicApiUrl: 'http://localhost:7940',
+      deploymentMode: 'multi_tenant',
+      channels: {
+        async sendTelegram() {
+          return { ok: true, channel: 'telegram', messageId: '1' };
+        },
+        async sendBark() {
+          return { ok: true, channel: 'bark' };
+        },
+        async sendResendEmail() {
+          return { ok: true, channel: 'resend' };
+        },
+        async sendSignedWebhook() {
+          return { ok: true, channel: 'webhook', status: 200 };
+        },
+      },
+    });
+
+    const signupRes = await runtime.app.request('/v1/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'solo@justact.test',
+        password: 'StrongPassword!9',
+        displayName: 'Solo Founder',
+        workspaceName: 'Just Act Studio',
+        ownerDisplayName: 'Boss',
+      }),
+    });
+    expect(signupRes.status).toBe(201);
+    const { token } = (await signupRes.json()) as { token: string };
+
+    // 1. Fetch catalog & live previews
+    const presetsRes = await runtime.app.request('/v1/cockpit/presets', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(presetsRes.status).toBe(200);
+    const presetsJson = (await presetsRes.json()) as {
+      teamProfiles: unknown[];
+      autonomyPresets: unknown[];
+      hqProviderPresets: unknown[];
+      sopTemplates: unknown[];
+      behaviorPreview: unknown[];
+    };
+    expect(presetsJson.teamProfiles.length).toBe(3);
+    expect(presetsJson.autonomyPresets.length).toBe(4);
+    expect(presetsJson.hqProviderPresets.length).toBe(5);
+    expect(presetsJson.sopTemplates.length).toBeGreaterThanOrEqual(4);
+    expect(presetsJson.behaviorPreview.length).toBe(8);
+
+    const previewJustAct = (await (
+      await runtime.app.request('/v1/cockpit/presets/preview', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ teamProfile: 'solo_builder', autonomyPreset: 'full_autonomy' }),
+      })
+    ).json()) as {
+      policy: { hqSingleSpendCapCents: number; hqCanBlindFillVault: boolean };
+      behaviorPreview: { id: string; outcomeLabel: string }[];
+    };
+    expect(previewJustAct.policy.hqSingleSpendCapCents).toBe(25_000);
+    expect(previewJustAct.policy.hqCanBlindFillVault).toBe(true);
+    expect(
+      previewJustAct.behaviorPreview.find((r) => r.id === 'small_spend')?.outcomeLabel,
+    ).toContain('Just Act');
+
+    // 2. Apply one-click "Just Act" preset (idempotent SOP upsert + audit entry)
+    const applyRes = await runtime.app.request('/v1/cockpit/presets/apply', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        teamProfile: 'solo_builder',
+        autonomyPreset: 'full_autonomy',
+        installStarterSops: true,
+        timezone: 'Europe/Berlin',
+      }),
+    });
+    expect(applyRes.status).toBe(200);
+    const applyJson = (await applyRes.json()) as {
+      ok: boolean;
+      autonomyPreset: string;
+      appliedSopsCount: number;
+    };
+    expect(applyJson.ok).toBe(true);
+    expect(applyJson.autonomyPreset).toBe('full_autonomy');
+    expect(applyJson.appliedSopsCount).toBe(3);
+
+    const meAfter = (await (
+      await runtime.app.request('/v1/auth/me', { headers: { Authorization: `Bearer ${token}` } })
+    ).json()) as { tenant: { teamProfile: string; autonomyPreset: string } };
+    expect(meAfter.tenant.teamProfile).toBe('solo_builder');
+    expect(meAfter.tenant.autonomyPreset).toBe('full_autonomy');
+
+    // 3. Mint agent key & test Just Act fast-path with ZERO HQ LLM configured!
+    const keyRes = await runtime.app.request('/v1/cockpit/api-keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'solo-agent' }),
+    });
+    const { plaintextKey: apiKey } = (await keyRes.json()) as { plaintextKey: string };
+
+    const fastRes = await runtime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'just-act-fast-40-usd',
+        kind: 'approval',
+        urgency: 'normal',
+        summary: 'Spin up temporary $40 GPU batch worker',
+        spend_estimate_cents: 4_000,
+        irreversible: false,
+        wait_seconds: 5,
+      }),
+    });
+    expect(fastRes.status).toBe(201);
+    const fastBody = (await fastRes.json()) as {
+      status: string;
+      directive?: { type: string; message: string };
+    };
+    expect(fastBody.status).toBe('directive_ready');
+    expect(fastBody.directive?.type).toBe('approved');
+    expect(fastBody.directive?.message).toContain('Boss');
+
+    // 4. Hard safety rails still escalate to Owner even in Just Act mode!
+    const irrevRes = await runtime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'just-act-irrev-check',
+        kind: 'approval',
+        urgency: 'critical',
+        summary: 'Permanently delete production database',
+        spend_estimate_cents: 0,
+        irreversible: true,
+        wait_seconds: 0,
+      }),
+    });
+    expect(irrevRes.status).toBe(201);
+    const irrevBody = (await irrevRes.json()) as { status: string };
+    expect(irrevBody.status).toBe('waiting_for_owner');
+
+    const overCapRes = await runtime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'just-act-overcap-check',
+        kind: 'approval',
+        urgency: 'high',
+        summary: 'Buy $500 enterprise license',
+        spend_estimate_cents: 50_000,
+        irreversible: false,
+        wait_seconds: 0,
+      }),
+    });
+    expect(overCapRes.status).toBe(201);
+    const overCapBody = (await overCapRes.json()) as { status: string };
+    expect(overCapBody.status).toBe('waiting_for_owner');
+
+    // 5. Audit hash chain remains 100% valid after preset apply + fast-path resolution
+    const verifyRes = await runtime.app.request('/v1/cockpit/audit/verify', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const verifyJson = (await verifyRes.json()) as { valid: boolean; checkedEntries: number };
+    expect(verifyJson.valid).toBe(true);
+    expect(verifyJson.checkedEntries).toBeGreaterThanOrEqual(4);
+
+    await localPg.close();
+  });
 });

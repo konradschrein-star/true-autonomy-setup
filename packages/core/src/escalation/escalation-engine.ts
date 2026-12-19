@@ -349,6 +349,9 @@ export class EscalationEngine {
 
     const settings: TenantPolicySettings = {
       killSwitchActive: tenant.killSwitchActive,
+      teamProfile: (policyRow?.teamProfile as TenantPolicySettings['teamProfile']) ?? 'solo_builder',
+      autonomyPreset:
+        (policyRow?.autonomyPreset as TenantPolicySettings['autonomyPreset']) ?? 'guided',
       hqEnabled: policyRow?.hqEnabled ?? true,
       hqCanActOnScreen: policyRow?.hqCanActOnScreen ?? false,
       hqCanBlindFillVault: policyRow?.hqCanBlindFillVault ?? false,

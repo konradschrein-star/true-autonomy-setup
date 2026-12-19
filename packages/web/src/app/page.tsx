@@ -89,6 +89,8 @@ export default function AuthPage() {
           }),
         });
         setStoredToken(res.token);
+        router.replace('/get-started');
+        return;
       } else {
         const res = await apiRequest<{ token: string }>('/v1/auth/login', {
           method: 'POST',

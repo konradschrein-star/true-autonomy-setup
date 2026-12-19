@@ -82,6 +82,8 @@ export const tenantPolicySettings = pgTable('tenant_policy_settings', {
   tenantId: uuid('tenant_id')
     .primaryKey()
     .references(() => tenants.id, { onDelete: 'cascade' }),
+  teamProfile: text('team_profile').notNull().default('solo_builder'),
+  autonomyPreset: text('autonomy_preset').notNull().default('guided'),
   hqEnabled: boolean('hq_enabled').notNull().default(true),
   hqCanActOnScreen: boolean('hq_can_act_on_screen').notNull().default(false),
   hqCanBlindFillVault: boolean('hq_can_blind_fill_vault').notNull().default(false),

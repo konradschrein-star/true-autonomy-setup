@@ -74,6 +74,8 @@ CREATE INDEX IF NOT EXISTS agent_api_keys_tenant_idx ON agent_api_keys (tenant_i
 
 CREATE TABLE IF NOT EXISTS tenant_policy_settings (
   tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  team_profile TEXT NOT NULL DEFAULT 'solo_builder',
+  autonomy_preset TEXT NOT NULL DEFAULT 'guided',
   hq_enabled BOOLEAN NOT NULL DEFAULT TRUE,
   hq_can_act_on_screen BOOLEAN NOT NULL DEFAULT FALSE,
   hq_can_blind_fill_vault BOOLEAN NOT NULL DEFAULT FALSE,
@@ -289,6 +291,9 @@ CREATE TABLE IF NOT EXISTS telegram_message_links (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (tenant_id, chat_id, message_id)
 );
+
+ALTER TABLE tenant_policy_settings ADD COLUMN IF NOT EXISTS team_profile TEXT NOT NULL DEFAULT 'solo_builder';
+ALTER TABLE tenant_policy_settings ADD COLUMN IF NOT EXISTS autonomy_preset TEXT NOT NULL DEFAULT 'guided';
 `;
 
 export const RLS_SQL = `

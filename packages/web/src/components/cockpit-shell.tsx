@@ -22,9 +22,11 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Sparkles,
   Sun,
   User,
   X,
+  Zap,
 } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
@@ -45,7 +47,7 @@ import {
   resolveApiBase,
   setStoredToken,
 } from '@/lib/api';
-import { initialsFromName } from '@/lib/format';
+import { formatAutonomyPresetLabel, initialsFromName } from '@/lib/format';
 import { useToast } from './toast';
 import { Badge, Button, ConfirmDialog, Field, Input, Modal } from './ui';
 
@@ -56,6 +58,8 @@ export interface TenantHeaderInfo {
   ownerDisplayName: string;
   killSwitchActive: boolean;
   killSwitchReason: string | null;
+  teamProfile?: string;
+  autonomyPreset?: string;
 }
 
 export interface WorkspaceSummary {
@@ -103,6 +107,7 @@ interface AuthMeResponse {
 
 const NAV_ITEMS = [
   { href: '/overview', label: 'Overview', icon: LayoutDashboard },
+  { href: '/get-started', label: 'Quick setup', icon: Sparkles },
   { href: '/inbox', label: 'Inbox', icon: Inbox },
   { href: '/policies', label: 'Policies & vault', icon: Shield },
   { href: '/setup', label: 'Setup & agents', icon: Settings },
@@ -249,6 +254,7 @@ export function CockpitShell({
     es.addEventListener('escalation.updated', handleEvent);
     es.addEventListener('escalation.awaiting_owner', handleEvent);
     es.addEventListener('kill_switch.changed', handleEvent);
+    es.addEventListener('policy.updated', handleEvent);
 
     return () => {
       setSseConnected(false);
@@ -423,8 +429,46 @@ export function CockpitShell({
     router.replace('/');
   }
 
+  const applyQuickPreset = useCallback(
+    async (autonomyPreset: 'full_autonomy' | 'copilot', label: string) => {
+      try {
+        await apiRequest('/v1/cockpit/presets/apply', {
+          method: 'POST',
+          body: JSON.stringify({ autonomyPreset, installStarterSops: true }),
+        });
+        toast.success(`Switched to ${label}`);
+        await loadMe();
+        onKillSwitchChanged?.();
+      } catch (err) {
+        toast.error('Unable to switch preset', err instanceof Error ? err.message : undefined);
+      }
+    },
+    [loadMe, onKillSwitchChanged, toast],
+  );
+
   const commandItems = useMemo(() => {
     const items = [
+      {
+        id: 'nav-wizard',
+        label: 'Launch 60-Second Quick Setup Wizard',
+        hint: 'Team size, autonomy preset, brain, alerts, and agent config',
+        icon: Sparkles,
+        run: () => router.push('/get-started'),
+      },
+      {
+        id: 'act-just-act',
+        label: 'Enable "Just Act" (Full Autonomy Preset)',
+        hint: 'One-click max autonomy within hard card & Kill Switch rails',
+        icon: Zap,
+        run: () => void applyQuickPreset('full_autonomy', 'Just Act (Full Autonomy)'),
+      },
+      {
+        id: 'act-copilot',
+        label: 'Switch to "Ask Me First" (Co-Pilot)',
+        hint: '$0 autonomous spend, human sign-off on logins & actions',
+        icon: Shield,
+        run: () => void applyQuickPreset('copilot', 'Ask Me First (Co-Pilot)'),
+      },
       {
         id: 'nav-overview',
         label: 'Go to Overview',
@@ -497,7 +541,7 @@ export function CockpitShell({
     return items.filter(
       (i) => i.label.toLowerCase().includes(q) || i.hint.toLowerCase().includes(q),
     );
-  }, [cmdQuery, router, tenant?.killSwitchActive, theme]);
+  }, [applyQuickPreset, cmdQuery, router, tenant?.killSwitchActive, theme]);
 
   const pageTitle =
     title ?? NAV_ITEMS.find((n) => pathname.startsWith(n.href))?.label ?? 'True Autonomy';
@@ -628,6 +672,15 @@ export function CockpitShell({
             <span className="font-medium text-[var(--tx)]">
               {stats?.activeRemoteSessions ?? 0}
             </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--tx3)]">Posture</span>
+            <Link
+              href="/get-started"
+              className="font-medium text-[var(--ac)] hover:underline truncate max-w-[125px] text-right"
+            >
+              {formatAutonomyPresetLabel(tenant?.autonomyPreset)}
+            </Link>
           </div>
           <div className="flex items-center justify-between">
             <span className="text-[var(--tx3)]">Schedule</span>

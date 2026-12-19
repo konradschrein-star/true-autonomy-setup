@@ -100,6 +100,26 @@ export function formatCountdown(iso: string, nowMs: number): string {
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
+export function formatTeamProfileLabel(profile: string | undefined): string {
+  const map: Record<string, string> = {
+    solo_builder: 'Solo Operator',
+    lean_team: 'Operator + VAs',
+    agency_ops: 'Ops Team',
+  };
+  return (profile && map[profile]) || 'Solo Operator';
+}
+
+export function formatAutonomyPresetLabel(preset: string | undefined): string {
+  const map: Record<string, string> = {
+    full_autonomy: 'Just Act (Full Autonomy)',
+    delegated: 'High Autonomy',
+    guided: 'Guided Autonomy',
+    copilot: 'Ask Me First',
+    custom: 'Custom Policy',
+  };
+  return (preset && map[preset]) || 'Guided Autonomy';
+}
+
 export function initialsFromName(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return 'OP';

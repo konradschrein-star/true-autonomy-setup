@@ -83,6 +83,17 @@ interface DiagnosticsPayload {
   }[];
 }
 
+interface HqProviderPreset {
+  id: string;
+  label: string;
+  tagline: string;
+  adapterKind: 'model_api' | 'external_runner';
+  provider: string;
+  endpointUrl: string;
+  modelName: string;
+  requiresApiKey: boolean;
+}
+
 type SetupTab = 'agents' | 'hq' | 'channels' | 'team' | 'diagnostics';
 type IdeSnippetTab = 'claude' | 'codex' | 'cursor' | 'antigravity' | 'curl' | 'agents_md';
 
@@ -107,6 +118,7 @@ export default function SetupPage() {
   } | null>(null);
 
   // HQ Supervisor state
+  const [hqPresets, setHqPresets] = useState<HqProviderPreset[]>([]);
   const [hqAdapterKind, setHqAdapterKind] = useState<'model_api' | 'external_runner'>('model_api');
   const [hqProvider, setHqProvider] = useState('openai_compatible');
   const [hqEndpoint, setHqEndpoint] = useState('http://127.0.0.1:11434/v1');
@@ -175,14 +187,18 @@ export default function SetupPage() {
 
   const load = useCallback(async () => {
     try {
-      const [res, membersRes] = await Promise.all([
+      const [res, membersRes, presetsRes] = await Promise.all([
         apiRequest<SetupData>('/v1/cockpit/settings'),
         apiRequest<{
           members: { userId: string; email: string; displayName: string; role: string }[];
         }>('/v1/cockpit/members').catch(() => ({ members: [] })),
+        apiRequest<{ hqProviderPresets?: HqProviderPreset[] }>('/v1/cockpit/presets').catch(
+          () => ({ hqProviderPresets: [] }),
+        ),
       ]);
       setData(res);
       setMembers(membersRes.members);
+      setHqPresets(presetsRes.hqProviderPresets ?? []);
       if (res.hqConfig) {
         setHqAdapterKind(res.hqConfig.adapterKind);
         setHqProvider(res.hqConfig.provider);
@@ -832,6 +848,33 @@ export default function SetupPage() {
             </div>
 
             <form onSubmit={saveHq} className="flex flex-col gap-3.5">
+              {hqPresets.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-[var(--tx)]">
+                    Quick-fill provider template
+                  </span>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {hqPresets.map((prov) => (
+                      <button
+                        key={prov.id}
+                        type="button"
+                        onClick={() => {
+                          setHqAdapterKind(prov.adapterKind);
+                          setHqProvider(prov.provider);
+                          setHqEndpoint(prov.endpointUrl);
+                          setHqModel(prov.modelName);
+                        }}
+                        className="rounded-md border border-[var(--ln)] bg-[var(--bg)] hover:border-[var(--ac)] px-2.5 py-2 text-left cursor-pointer transition-colors"
+                      >
+                        <div className="text-xs font-medium text-[var(--tx)]">{prov.label}</div>
+                        <div className="text-[10px] text-[var(--tx3)] truncate mt-0.5">
+                          {prov.tagline}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
               <Field label="Adapter mode">
                 <Select
                   value={hqAdapterKind}

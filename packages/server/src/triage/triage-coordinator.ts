@@ -11,6 +11,7 @@ import {
   specialists,
   standingSops,
   telegramMessageLinks,
+  tenantPolicySettings,
   tenants,
   type EscalationEngine,
   type EscalationRow,
@@ -306,6 +307,13 @@ export class TriageCoordinator {
       .where(eq(hqAgentConfigs.tenantId, escalation.tenantId))
       .limit(1);
 
+    const [policyRow] = await this.deps.db
+      .select({ autonomyPreset: tenantPolicySettings.autonomyPreset })
+      .from(tenantPolicySettings)
+      .where(eq(tenantPolicySettings.tenantId, escalation.tenantId))
+      .limit(1);
+    const autonomyPreset = policyRow?.autonomyPreset ?? 'guided';
+
     const sops = await this.deps.db
       .select({ title: standingSops.title, bodyMarkdown: standingSops.bodyMarkdown })
       .from(standingSops)
@@ -314,6 +322,60 @@ export class TriageCoordinator {
       );
 
     const envelope = escalation.policyEnvelopeJson as PolicyEnvelope;
+
+    // Built-in "Just Act" Fast-Path: when Full Autonomy preset is active and no HQ LLM
+    // endpoint is configured yet, auto-resolve reversible non-login requests strictly inside
+    // the deterministic PolicyEnvelope so worker agents never stall on routine blocks.
+    const canFastPathJustAct =
+      autonomyPreset === 'full_autonomy' &&
+      !hqCfg?.endpointUrl &&
+      (escalation.kind === 'approval' ||
+        escalation.kind === 'blocker' ||
+        escalation.kind === 'clarification') &&
+      !escalation.irreversible &&
+      !escalation.targetDomain &&
+      !escalation.loginProvider &&
+      escalation.requestedSpendCents <= envelope.hqMaxSpendCents;
+
+    if (canFastPathJustAct) {
+      const directiveType =
+        escalation.kind === 'approval' && envelope.allowedDirectives.includes('approved')
+          ? 'approved'
+          : 'resume_with_instructions';
+      const fastDecision = {
+        action: 'resolve' as const,
+        directiveType: directiveType as 'approved' | 'resume_with_instructions',
+        message:
+          directiveType === 'approved'
+            ? `${ownerDisplayName} authorized autonomous execution within policy limits. Go ahead and complete this step.`
+            : `${ownerDisplayName} authorized you to act autonomously within policy limits. Choose the cleanest reversible path and continue.`,
+        committedSpendCents: escalation.requestedSpendCents,
+      };
+      const appliedFast = await this.deps.engine.applyHqDecision(
+        escalation.tenantId,
+        escalation.id,
+        fastDecision,
+      );
+      if (appliedFast.ignored) return;
+      if (appliedFast.revokedSessionIds.length > 0) {
+        this.deps.noVncProxy.revokeSessions(appliedFast.revokedSessionIds, 'hq_resolved');
+      }
+      if (
+        appliedFast.escalation.status === 'resolved_for_agent' ||
+        appliedFast.escalation.status === 'upheld_refusal'
+      ) {
+        this.notifyResolved(appliedFast.escalation, ownerDisplayName);
+        return;
+      }
+      await this.dispatchToOwner(
+        appliedFast.escalation,
+        remoteSession,
+        portalToken,
+        ownerDisplayName,
+      );
+      return;
+    }
+
     const runtimeConfig: HqRuntimeConfig = {
       adapterKind: (hqCfg?.adapterKind as 'model_api' | 'external_runner') ?? 'model_api',
       provider: hqCfg?.provider ?? 'openai_compatible',
@@ -347,6 +409,7 @@ export class TriageCoordinator {
           envelope,
           ownerDisplayName,
           standingSops: sops,
+          autonomyPreset,
           hqRunToken,
           hqCallbackBaseUrl:
             runtimeConfig.adapterKind === 'external_runner'

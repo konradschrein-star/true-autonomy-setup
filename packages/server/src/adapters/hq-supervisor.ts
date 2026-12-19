@@ -11,6 +11,7 @@ export interface HqTriageContext {
   envelope: PolicyEnvelope;
   ownerDisplayName: string;
   standingSops: { title: string; bodyMarkdown: string }[];
+  autonomyPreset?: string;
   hqRunToken?: string;
   hqCallbackBaseUrl?: string;
   remoteSessionAttachUrl?: string;
@@ -53,7 +54,9 @@ function buildSystemPrompt(ctx: HqTriageContext): string {
     `- Max spend cents: ${ctx.envelope.hqMaxSpendCents}`,
     `- Allow screen action: ${ctx.envelope.allowHqScreenAction}`,
     `- Allow blind-fill login: ${ctx.envelope.allowHqBlindFill}`,
-    `If unsure, or if a human is required, return action "escalate_to_specialist" or "escalate_to_owner".`,
+    ctx.autonomyPreset === 'full_autonomy'
+      ? `Posture: FULL AUTONOMY ("You should act"). Bias strongly toward resolving and unblocking the worker immediately whenever the request is reversible and inside the PolicyEnvelope above. Only escalate when human interaction (CAPTCHA, passkey, physical verification, or out-of-envelope authority) is genuinely required.`
+      : `If unsure, or if a human is required, return action "escalate_to_specialist" or "escalate_to_owner".`,
     `Return ONLY valid JSON matching: {"action":"resolve"|"escalate_to_specialist"|"escalate_to_owner"|"uphold_refusal","directiveType":"approved"|"resume_with_instructions"|"handled_externally_resume"|"terminate_task"|"refusal_upheld","chosenOption"?:string,"message":string,"committedSpendCents"?:number}`,
     '',
     'Standing SOPs:',
@@ -174,7 +177,11 @@ export function createLiveHqAgentAdapter(fetchImpl: typeof fetch = fetch): HqAge
 
       try {
         if (config.provider === 'anthropic') {
-          const res = await fetchImpl(config.endpointUrl, {
+          const baseUrl = config.endpointUrl.replace(/\/$/, '');
+          const anthropicUrl = baseUrl.endsWith('/v1/messages')
+            ? baseUrl
+            : `${baseUrl}/v1/messages`;
+          const res = await fetchImpl(anthropicUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',

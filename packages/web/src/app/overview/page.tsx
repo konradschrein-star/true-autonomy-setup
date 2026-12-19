@@ -14,21 +14,41 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Sparkles,
+  Zap,
 } from 'lucide-react';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
+import { useToast } from '@/components/toast';
 import { Badge, Button, EmptyState, Panel, ProgressBar, Skeleton } from '@/components/ui';
 import { apiRequest } from '@/lib/api';
 import {
+  formatAutonomyPresetLabel,
   formatCentsUsd,
   formatKindLabel,
   formatRelativeTime,
   formatStatusLabel,
+  formatTeamProfileLabel,
   formatTierLabel,
 } from '@/lib/format';
 
+interface ScenarioPreviewRow {
+  id: string;
+  scenario: string;
+  outcomeLabel: string;
+  tone: 'good' | 'accent' | 'warn' | 'bad' | 'neutral';
+  detail: string;
+}
+
 interface AnalyticsPayload {
+  posture?: {
+    teamProfile: string;
+    autonomyPreset: string;
+    hasHqConfigured: boolean;
+    hasSpecialists: boolean;
+  };
+  behaviorPreview?: ScenarioPreviewRow[];
   summary: {
     totalEscalations: number;
     openEscalations: number;
@@ -98,8 +118,10 @@ function statusTone(status: string): 'good' | 'warn' | 'bad' | 'accent' | 'neutr
 }
 
 export default function OverviewPage() {
+  const toast = useToast();
   const [data, setData] = useState<AnalyticsPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [busyPreset, setBusyPreset] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [hideCompletedChecklist, setHideCompletedChecklist] = useState(false);
 
@@ -119,6 +141,33 @@ export default function OverviewPage() {
     const tick = setInterval(() => setNowMs(Date.now()), 30000);
     return () => clearInterval(tick);
   }, [loadAnalytics]);
+
+  async function applyOneClickPreset(
+    autonomyPreset: 'full_autonomy' | 'delegated' | 'guided' | 'copilot',
+    label: string,
+  ) {
+    setBusyPreset(true);
+    try {
+      const tz =
+        typeof Intl !== 'undefined'
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+          : 'UTC';
+      await apiRequest('/v1/cockpit/presets/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          autonomyPreset,
+          installStarterSops: true,
+          timezone: tz,
+        }),
+      });
+      toast.success(`Switched to ${label}`, 'Policy Gate, Vault rules, and SOPs updated live.');
+      await loadAnalytics();
+    } catch (err) {
+      toast.error('Unable to apply preset', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyPreset(false);
+    }
+  }
 
   const checklistSteps = data
     ? [
@@ -140,9 +189,9 @@ export default function OverviewPage() {
         },
         {
           id: 'hq',
-          done: data.onboarding.hasHqConfigured,
-          label: 'Configure Tier 1 HQ Supervisor',
-          hint: 'Attach a model API or self-hosted runner to resolve routine blocks automatically.',
+          done: data.onboarding.hasHqConfigured || data.posture?.autonomyPreset === 'full_autonomy',
+          label: 'Configure Tier 1 HQ Supervisor (or Just Act)',
+          hint: 'Attach OpenAI/Anthropic/Ollama or use Just Act for instant policy-backed unblocks.',
           href: '/setup?tab=hq',
           cta: 'Configure HQ',
         },
@@ -166,7 +215,7 @@ export default function OverviewPage() {
           id: 'resolve',
           done: data.onboarding.hasResolvedEscalation,
           label: 'Resolve an escalation end-to-end',
-          hint: 'Send a directive back to the paused agent and verify the tamper-evident audit entry.',
+          hint: 'Verify a directive returns cleanly to the waiting agent and logs to the audit chain.',
           href: '/inbox',
           cta: 'Open inbox',
         },
@@ -175,24 +224,34 @@ export default function OverviewPage() {
 
   const completedSteps = checklistSteps.filter((s) => s.done).length;
   const maxDailyTotal = Math.max(1, ...(data?.dailyVolume.map((d) => d.total) ?? [1]));
+  const isJustAct = data?.posture?.autonomyPreset === 'full_autonomy';
 
   return (
     <CockpitShell
       title="Overview"
-      subtitle="Live operational health, autonomous resolution rate, spend guardrails, and readiness"
+      subtitle="Live operational health, one-click autonomy posture, spend guardrails, and readiness"
       onKillSwitchChanged={() => void loadAnalytics()}
       onLiveEvent={() => void loadAnalytics()}
       headerActions={
-        <Link href="/inbox?simulate=1">
-          <Button variant="primary" size="sm">
-            <Play className="h-3.5 w-3.5" />
-            Simulate escalation
-          </Button>
-        </Link>
+        <div className="flex items-center gap-2">
+          <Link href="/get-started">
+            <Button variant="secondary" size="sm">
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Quick setup</span>
+            </Button>
+          </Link>
+          <Link href="/inbox?simulate=1">
+            <Button variant="primary" size="sm">
+              <Play className="h-3.5 w-3.5" />
+              Simulate
+            </Button>
+          </Link>
+        </div>
       }
     >
       {loading || !data ? (
         <div className="flex flex-col gap-5">
+          <Skeleton className="h-28" />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <Skeleton className="h-24" />
             <Skeleton className="h-24" />
@@ -200,13 +259,86 @@ export default function OverviewPage() {
             <Skeleton className="h-24" />
           </div>
           <Skeleton className="h-56" />
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <Skeleton className="h-60" />
-            <Skeleton className="h-60" />
-          </div>
         </div>
       ) : (
         <div className="flex flex-col gap-5">
+          {/* Ergonomic Autonomy Posture & One-Click "Just Act" Bar */}
+          <Panel className="p-5 flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold">Autonomy posture</h2>
+                  <Badge tone={isJustAct ? 'good' : 'accent'}>
+                    {formatAutonomyPresetLabel(data.posture?.autonomyPreset)}
+                  </Badge>
+                  <Badge tone="neutral">
+                    {formatTeamProfileLabel(data.posture?.teamProfile)}
+                  </Badge>
+                </div>
+                <p className="text-xs text-[var(--tx2)] mt-1 max-w-2xl">
+                  {isJustAct
+                    ? 'Full Autonomy ("Just Act") is active: reversible approvals and routine blockers resolve automatically within your policy caps. Payment cards, irreversible actions, and Kill Switch remain strictly enforced.'
+                    : 'Switch presets in one click to control how freely your agents act without hand-editing dozens of rules.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!isJustAct ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busyPreset}
+                    onClick={() =>
+                      void applyOneClickPreset('full_autonomy', 'Just Act (Full Autonomy)')
+                    }
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    Enable Just Act
+                  </Button>
+                ) : (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busyPreset}
+                    onClick={() => void applyOneClickPreset('guided', 'Guided Autonomy')}
+                  >
+                    Switch to Guided
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busyPreset}
+                  onClick={() => void applyOneClickPreset('copilot', 'Ask Me First')}
+                >
+                  Ask First
+                </Button>
+                <Link href="/get-started">
+                  <Button variant="secondary" size="sm">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    60s Setup Wizard
+                  </Button>
+                </Link>
+              </div>
+            </div>
+
+            {data.behaviorPreview && data.behaviorPreview.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-3 border-t border-[var(--ln)]">
+                {data.behaviorPreview.slice(0, 4).map((row) => (
+                  <div
+                    key={row.id}
+                    className="rounded-md border border-[var(--ln)] bg-[var(--bg)] px-3 py-2 flex flex-col gap-1"
+                  >
+                    <div className="text-[11px] text-[var(--tx3)] truncate">{row.scenario}</div>
+                    <div>
+                      <Badge tone={row.tone}>{row.outcomeLabel}</Badge>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </Panel>
+
           {/* KPI Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <Panel className="p-4 flex flex-col gap-2">
@@ -275,8 +407,7 @@ export default function OverviewPage() {
                     </Badge>
                   </div>
                   <p className="text-xs text-[var(--tx2)] mt-0.5">
-                    Complete these steps to put your autonomous agent fleet behind full policy and
-                    vault controls.
+                    Prefer a guided flow? Launch the 60-second Quick Setup Wizard above.
                   </p>
                 </div>
                 {completedSteps === checklistSteps.length ? (
@@ -293,28 +424,28 @@ export default function OverviewPage() {
               <ProgressBar value={completedSteps} max={checklistSteps.length} className="mb-4" />
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {checklistSteps.map((step) => (
+                {checklistSteps.map((stepItem) => (
                   <div
-                    key={step.id}
+                    key={stepItem.id}
                     className="rounded-md border border-[var(--ln)] bg-[var(--bg)] px-3.5 py-3 flex items-start justify-between gap-3"
                   >
                     <div className="flex items-start gap-2.5 min-w-0">
-                      {step.done ? (
+                      {stepItem.done ? (
                         <CheckCircle2 className="h-4 w-4 text-[var(--good)] shrink-0 mt-0.5" />
                       ) : (
                         <Circle className="h-4 w-4 text-[var(--tx3)] shrink-0 mt-0.5" />
                       )}
                       <div className="min-w-0">
-                        <div className="text-xs font-medium text-[var(--tx)]">{step.label}</div>
+                        <div className="text-xs font-medium text-[var(--tx)]">{stepItem.label}</div>
                         <div className="text-[11px] text-[var(--tx3)] mt-0.5 leading-snug">
-                          {step.hint}
+                          {stepItem.hint}
                         </div>
                       </div>
                     </div>
-                    {!step.done ? (
-                      <Link href={step.href} className="shrink-0">
+                    {!stepItem.done ? (
+                      <Link href={stepItem.href} className="shrink-0">
                         <Button variant="secondary" size="sm">
-                          {step.cta}
+                          {stepItem.cta}
                         </Button>
                       </Link>
                     ) : (
@@ -379,7 +510,7 @@ export default function OverviewPage() {
               <div className="flex flex-wrap items-center gap-4 text-[11px] text-[var(--tx2)] pt-2 border-t border-[var(--ln)]">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-xs bg-[var(--good)]" />
-                  Tier 1 HQ auto-resolved
+                  Tier 1 HQ / Just Act auto-resolved
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-xs bg-[var(--ac)]" />
@@ -399,7 +530,7 @@ export default function OverviewPage() {
                   </div>
                   <Link href="/policies">
                     <Button variant="ghost" size="sm">
-                      Edit caps
+                      Fine-tune
                     </Button>
                   </Link>
                 </div>
@@ -488,13 +619,13 @@ export default function OverviewPage() {
               <EmptyState
                 icon={<ShieldCheck className="h-5 w-5" />}
                 title="No escalations yet"
-                description="Connect an agent via MCP or run a dry-run simulation to watch the policy gate and resolution ladder in action."
+                description="Run the 60-second setup wizard or trigger a dry-run simulation to see your active posture in action."
                 action={
                   <div className="flex items-center gap-2">
-                    <Link href="/inbox?simulate=1">
+                    <Link href="/get-started">
                       <Button variant="primary" size="sm">
-                        <Play className="h-3.5 w-3.5" />
-                        Run simulation
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Launch Quick Setup
                       </Button>
                     </Link>
                     <Link href="/setup?tab=agents">

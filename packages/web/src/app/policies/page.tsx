@@ -12,8 +12,11 @@ import {
   Plus,
   Scale,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  Zap,
 } from 'lucide-react';
+import Link from 'next/link';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
 import { useToast } from '@/components/toast';
@@ -34,7 +37,9 @@ import { apiRequest } from '@/lib/api';
 import {
   centsToDollarsInput,
   dollarsInputToCents,
+  formatAutonomyPresetLabel,
   formatKindLabel,
+  formatTeamProfileLabel,
   formatTierLabel,
 } from '@/lib/format';
 
@@ -45,12 +50,19 @@ interface PolicyRuleItem {
   enabled: boolean;
   match: {
     kinds?: string[];
-    domainContains?: string;
+    domains?: string[];
   };
   action: {
-    forceTier?: 'hq_agent' | 'specialist' | 'owner';
-    deny?: boolean;
+    forceMinTier?: 'hq_agent' | 'specialist' | 'owner';
+    hardDeny?: boolean;
   };
+}
+
+interface SopStarterTemplate {
+  slug: string;
+  title: string;
+  bodyMarkdown: string;
+  tags: string[];
 }
 
 interface SettingsPayload {
@@ -64,6 +76,8 @@ interface SettingsPayload {
     };
   };
   policy: {
+    teamProfile?: string;
+    autonomyPreset?: string;
     hqEnabled: boolean;
     hqCanActOnScreen: boolean;
     hqCanBlindFillVault: boolean;
@@ -145,6 +159,11 @@ export default function PoliciesPage() {
     successText: string;
   } | null>(null);
 
+  // Presets & Starter SOP templates
+  const [sopTemplates, setSopTemplates] = useState<SopStarterTemplate[]>([]);
+  const [activeTeamProfile, setActiveTeamProfile] = useState<'solo_builder' | 'lean_team' | 'agency_ops'>('solo_builder');
+  const [activeAutonomyPreset, setActiveAutonomyPreset] = useState<string>('guided');
+
   // Policy & Off-Hours state (USD dollars in UI!)
   const [ownerDisplayName, setOwnerDisplayName] = useState('Owner');
   const [hqEnabled, setHqEnabled] = useState(true);
@@ -207,8 +226,18 @@ export default function PoliciesPage() {
 
   const load = useCallback(async () => {
     try {
-      const res = await apiRequest<SettingsPayload>('/v1/cockpit/settings');
+      const [res, presetsRes] = await Promise.all([
+        apiRequest<SettingsPayload>('/v1/cockpit/settings'),
+        apiRequest<{ sopTemplates?: SopStarterTemplate[] }>('/v1/cockpit/presets').catch(() => ({
+          sopTemplates: [],
+        })),
+      ]);
       setData(res);
+      setSopTemplates(presetsRes.sopTemplates ?? []);
+      setActiveTeamProfile(
+        (res.policy.teamProfile as 'solo_builder' | 'lean_team' | 'agency_ops') ?? 'solo_builder',
+      );
+      setActiveAutonomyPreset(res.policy.autonomyPreset ?? 'guided');
       setOwnerDisplayName(res.tenant.ownerDisplayName);
       setHqEnabled(res.policy.hqEnabled);
       setHqCanActOnScreen(res.policy.hqCanActOnScreen);
@@ -426,16 +455,68 @@ export default function PoliciesPage() {
     }
   }
 
+  async function applyPresetFromPolicies(
+    autonomyPreset: 'full_autonomy' | 'delegated' | 'guided' | 'copilot',
+    nextTeamProfile?: 'solo_builder' | 'lean_team' | 'agency_ops',
+  ) {
+    setBusy(true);
+    try {
+      const tz =
+        typeof Intl !== 'undefined'
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone || offHoursTz || 'UTC'
+          : offHoursTz || 'UTC';
+      await apiRequest('/v1/cockpit/presets/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          teamProfile: nextTeamProfile ?? activeTeamProfile,
+          autonomyPreset,
+          installStarterSops: true,
+          timezone: tz,
+        }),
+      });
+      toast.success(
+        `Applied ${formatAutonomyPresetLabel(autonomyPreset)}`,
+        'Updated spend caps, capability toggles, Vault mode, and starter SOPs.',
+      );
+      await load();
+    } catch (err) {
+      toast.error('Unable to apply preset', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function installSopTemplate(tpl: SopStarterTemplate) {
+    setBusy(true);
+    try {
+      await apiRequest('/v1/cockpit/sops', {
+        method: 'POST',
+        body: JSON.stringify({
+          slug: tpl.slug,
+          title: tpl.title,
+          bodyMarkdown: tpl.bodyMarkdown,
+          tags: tpl.tags,
+        }),
+      });
+      toast.success(`Installed SOP: ${tpl.title}`);
+      await load();
+    } catch (err) {
+      toast.error('Unable to install template', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function addRule(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     try {
       const action =
         ruleEffect === 'deny'
-          ? { deny: true }
+          ? { hardDeny: true }
           : ruleEffect === 'force_specialist'
-            ? { forceTier: 'specialist' as const }
-            : { forceTier: 'owner' as const };
+            ? { forceMinTier: 'specialist' as const }
+            : { forceMinTier: 'owner' as const };
       await apiRequest('/v1/cockpit/rules', {
         method: 'POST',
         body: JSON.stringify({
@@ -443,7 +524,7 @@ export default function PoliciesPage() {
           priority: 100,
           match: {
             ...(ruleKind ? { kinds: [ruleKind] } : {}),
-            ...(ruleDomain.trim() ? { domainContains: ruleDomain.trim() } : {}),
+            ...(ruleDomain.trim() ? { domains: splitCsv(ruleDomain) } : {}),
           },
           action,
         }),
@@ -530,7 +611,106 @@ export default function PoliciesPage() {
 
       {/* TAB 1: GUARDRAILS & SPEND */}
       {!loading && tab === 'guardrails' ? (
-        <form onSubmit={savePolicy} className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="flex flex-col gap-5">
+          {/* One-Click Autonomy & Team Preset Bar */}
+          <Panel className="p-5 flex flex-col gap-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold">One-click autonomy presets</h2>
+                  <Badge tone={activeAutonomyPreset === 'full_autonomy' ? 'good' : 'accent'}>
+                    {formatAutonomyPresetLabel(activeAutonomyPreset)}
+                  </Badge>
+                  <Badge tone="neutral">{formatTeamProfileLabel(activeTeamProfile)}</Badge>
+                </div>
+                <p className="text-xs text-[var(--tx2)] mt-0.5">
+                  Pick a preset to configure spend caps, screen actions, Vault access, and starter
+                  SOPs instantly, or fine-tune individual numbers below.
+                </p>
+              </div>
+              <Link href="/get-started">
+                <Button variant="ghost" size="sm">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Open guided wizard
+                </Button>
+              </Link>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {(
+                [
+                  ['full_autonomy', 'Just Act (Full Autonomy)', 'Max speed, $250 HQ cap, Vault ON'],
+                  ['delegated', 'High Autonomy', '$100 HQ cap, Google human-only'],
+                  ['guided', 'Guided Autonomy', '$20 HQ cap, logins to human'],
+                  ['copilot', 'Ask Me First', '$0 HQ cap, strict allowlist'],
+                ] as const
+              ).map(([id, title, sub]) => {
+                const isSelected = activeAutonomyPreset === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void applyPresetFromPolicies(id)}
+                    className={`rounded-md border p-3 text-left cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'border-[var(--ac)] bg-[var(--s2)]'
+                        : 'border-[var(--ln)] bg-[var(--bg)] hover:border-[var(--ln2)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-[var(--tx)]">
+                      <span className="flex items-center gap-1.5">
+                        {id === 'full_autonomy' ? (
+                          <Zap className="h-3.5 w-3.5 text-[var(--ac)]" />
+                        ) : null}
+                        {title}
+                      </span>
+                      {isSelected ? <Check className="h-3.5 w-3.5 text-[var(--good)]" /> : null}
+                    </div>
+                    <div className="text-[11px] text-[var(--tx3)] mt-1">{sub}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--ln)] text-xs">
+              <span className="text-[var(--tx3)]">Team shape:</span>
+              {(
+                [
+                  ['solo_builder', 'Solo Operator'],
+                  ['lean_team', 'Operator + VAs'],
+                  ['agency_ops', 'Ops Team'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setActiveTeamProfile(id);
+                    const safePreset =
+                      activeAutonomyPreset === 'custom'
+                        ? 'guided'
+                        : (activeAutonomyPreset as
+                            | 'full_autonomy'
+                            | 'delegated'
+                            | 'guided'
+                            | 'copilot');
+                    void applyPresetFromPolicies(safePreset, id);
+                  }}
+                  className={`px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
+                    activeTeamProfile === id
+                      ? 'border-[var(--ac)] bg-[var(--s2)] text-[var(--tx)]'
+                      : 'border-[var(--ln)] bg-[var(--bg)] text-[var(--tx3)] hover:text-[var(--tx)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </Panel>
+
+          <form onSubmit={savePolicy} className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <Panel className="lg:col-span-7 p-5 flex flex-col gap-4">
             <div>
               <h2 className="text-sm font-semibold">Opaque Owner Facade & USD spend ceilings</h2>
@@ -649,6 +829,7 @@ export default function PoliciesPage() {
             </div>
           </Panel>
         </form>
+        </div>
       ) : null}
 
       {/* TAB 2: OFF-HOURS */}
@@ -1043,7 +1224,7 @@ export default function PoliciesPage() {
                 <option value="refusal">Agent refusal</option>
               </Select>
               <Input
-                placeholder="Domain contains (optional)"
+                placeholder="Domains (comma separated, e.g. stripe.com)"
                 value={ruleDomain}
                 onChange={(e) => setRuleDomain(e.target.value)}
               />
@@ -1076,11 +1257,11 @@ export default function PoliciesPage() {
                     <div className="min-w-0">
                       <div className="font-medium text-[var(--tx)]">{r.name}</div>
                       <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                        <Badge tone={r.action.deny ? 'bad' : 'accent'}>
-                          {r.action.deny
+                        <Badge tone={r.action.hardDeny ? 'bad' : 'accent'}>
+                          {r.action.hardDeny
                             ? 'Hard deny'
-                            : r.action.forceTier
-                              ? formatTierLabel(r.action.forceTier)
+                            : r.action.forceMinTier
+                              ? formatTierLabel(r.action.forceMinTier)
                               : 'Custom'}
                         </Badge>
                         {r.match.kinds?.map((k) => (
@@ -1088,9 +1269,11 @@ export default function PoliciesPage() {
                             {formatKindLabel(k)}
                           </Badge>
                         ))}
-                        {r.match.domainContains ? (
-                          <Badge tone="neutral">{r.match.domainContains}</Badge>
-                        ) : null}
+                        {r.match.domains?.map((dom) => (
+                          <Badge key={dom} tone="neutral">
+                            {dom}
+                          </Badge>
+                        ))}
                       </div>
                     </div>
                     <Button
@@ -1125,6 +1308,30 @@ export default function PoliciesPage() {
               </p>
             </div>
             <form onSubmit={addSop} className="flex flex-col gap-2.5">
+              {sopTemplates.length > 0 ? (
+                <div className="flex flex-col gap-1.5 pb-2 border-b border-[var(--ln)]">
+                  <span className="text-[11px] font-medium text-[var(--tx3)]">
+                    One-click starter SOP templates
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {sopTemplates.map((tpl) => {
+                      const alreadyAdded = data?.standingSops.some((s) => s.slug === tpl.slug);
+                      return (
+                        <button
+                          key={tpl.slug}
+                          type="button"
+                          disabled={busy || alreadyAdded}
+                          onClick={() => void installSopTemplate(tpl)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--ln2)] bg-[var(--bg)] px-2.5 py-1 text-[11px] text-[var(--tx2)] hover:text-[var(--tx)] hover:border-[var(--ac)] disabled:opacity-45 cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3 text-[var(--ac)]" />
+                          {tpl.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
               <Input
                 required
                 minLength={2}

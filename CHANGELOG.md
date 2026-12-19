@@ -2,6 +2,17 @@
 
 All notable changes to **True Autonomy** are documented in this file.
 
+## [0.4.0] - Zero-Friction Guided Setup, Team Profiles, & One-Click "Just Act" Autonomy
+
+### Added
+- **Team Profiles & 4 Autonomy Presets (`packages/core/src/presets.ts`)**: Shared deterministic presets for `Solo Operator`, `Operator + VAs`, and `Ops Team` across `Full Autonomy: Just Act`, `High Autonomy: Delegate & Ship`, `Guided Autonomy`, and `Ask Me First (Co-Pilot)`.
+- **One-Click "Just Act" Fast-Path**: Enabling `Full Autonomy: Just Act` atomically configures spend caps ($250/action, $1,000/24h), screen actions, scoped non-card Vault Blind-Fill, off-hours, and starter Bias-to-Action SOPs, and auto-resolves reversible non-login requests strictly inside PolicyEnvelope even before an HQ LLM API key is connected (while permanently enforcing payment card hard-block, irreversible Owner sign-off, agent refusal review, and Kill Switch).
+- **60-Second Guided Setup Wizard (`/get-started`)**: Progressive 4-step wizard (Team size -> Autonomy level with live real-engine "What happens when..." preview -> Quick-connect HQ provider presets & alerts -> Mint key, copy IDE config, and fire a live $25 approval test). New signups route straight into `/get-started`.
+- **One-Click Controls Everywhere**: Overview Autonomy Posture bar with 1-click "Enable Just Act", `Cmd/Ctrl+K` quick posture switchers, Policies preset bar + 1-click starter SOP templates, and 5 quick-fill HQ provider templates (`OpenAI`, `Anthropic Claude`, `Local Ollama`, `OpenRouter`, `Self-Hosted Runner`).
+
+### Fixed
+- Aligned Custom Policy Rule builder in `/policies` with `PolicyRuleMatchSchema` (`domains`) and `PolicyRuleActionSchema` (`hardDeny`, `forceMinTier`) and normalized Anthropic `/v1/messages` endpoint URLs in `hq-supervisor.ts`.
+
 ## [0.3.0] - Commercial Product & UX Overhaul
 
 ### Added

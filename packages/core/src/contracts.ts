@@ -200,8 +200,22 @@ export interface PolicyRuleDefinition {
   action: PolicyRuleAction;
 }
 
+export const TeamProfileSchema = z.enum(['solo_builder', 'lean_team', 'agency_ops']);
+export type TeamProfile = z.infer<typeof TeamProfileSchema>;
+
+export const AutonomyPresetSchema = z.enum([
+  'copilot',
+  'guided',
+  'delegated',
+  'full_autonomy',
+  'custom',
+]);
+export type AutonomyPreset = z.infer<typeof AutonomyPresetSchema>;
+
 export interface TenantPolicySettings {
   killSwitchActive: boolean;
+  teamProfile?: TeamProfile;
+  autonomyPreset?: AutonomyPreset;
   hqEnabled: boolean;
   hqCanActOnScreen: boolean;
   hqCanBlindFillVault: boolean;

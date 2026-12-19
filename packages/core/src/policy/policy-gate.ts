@@ -235,20 +235,26 @@ export function evaluatePolicyGate(
   const reqSpend = input.spend_estimate_cents;
   if (reqSpend > 0) {
     const hqProjected = spend.hqDailySpentCents + reqSpend;
-    if (reqSpend > settings.hqSingleSpendCapCents || hqProjected > settings.hqDailySpendCapCents) {
-      raiseMinTier(
-        'specialist',
-        `Requested spend (${reqSpend}c, projected 24h ${hqProjected}c) exceeds HQ ceiling.`,
-      );
+    const hqExceedsCap =
+      !settings.hqEnabled ||
+      reqSpend > settings.hqSingleSpendCapCents ||
+      hqProjected > settings.hqDailySpendCapCents;
+    if (hqExceedsCap) {
+      if (settings.hqEnabled) {
+        raiseMinTier(
+          'specialist',
+          `Requested spend (${reqSpend}c, projected 24h ${hqProjected}c) exceeds HQ ceiling.`,
+        );
+      }
       allowHqScreenAction = false;
-    }
 
-    const vaProjected = spend.vaDailySpentCents + reqSpend;
-    if (reqSpend > settings.vaSingleSpendCapCents || vaProjected > settings.vaDailySpendCapCents) {
-      raiseMinTier(
-        'owner',
-        `Requested spend (${reqSpend}c, projected 24h ${vaProjected}c) exceeds Specialist ceiling.`,
-      );
+      const vaProjected = spend.vaDailySpentCents + reqSpend;
+      if (reqSpend > settings.vaSingleSpendCapCents || vaProjected > settings.vaDailySpendCapCents) {
+        raiseMinTier(
+          'owner',
+          `Requested spend (${reqSpend}c, projected 24h ${vaProjected}c) exceeds Specialist ceiling.`,
+        );
+      }
     }
   }
 

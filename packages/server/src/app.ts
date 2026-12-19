@@ -1,7 +1,16 @@
 import { existsSync } from 'node:fs';
 import {
+  AUTONOMY_PRESETS,
+  AutonomyPresetSchema,
+  HQ_PROVIDER_PRESETS,
+  SOP_STARTER_TEMPLATES,
+  TEAM_PROFILES,
+  TeamProfileSchema,
   agentApiKeys,
+  appendAuditEntry,
   auditLog,
+  buildPolicyBehaviorPreview,
+  buildPresetPolicySettings,
   builtInVaultItems,
   channelConfigs,
   ContactOwnerInputSchema,
@@ -481,6 +490,15 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       );
     const awaitingOwner = openRows.filter((r) => r.status === 'awaiting_owner').length;
 
+    const [policyMeta] = await db
+      .select({
+        teamProfile: tenantPolicySettings.teamProfile,
+        autonomyPreset: tenantPolicySettings.autonomyPreset,
+      })
+      .from(tenantPolicySettings)
+      .where(eq(tenantPolicySettings.tenantId, sess.tenantId))
+      .limit(1);
+
     return c.json({
       session: sess,
       deploymentMode,
@@ -493,6 +511,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         killSwitchActive: tenant.killSwitchActive,
         killSwitchReason: tenant.killSwitchReason,
         offHoursConfig: tenant.offHoursConfig,
+        teamProfile: policyMeta?.teamProfile ?? 'solo_builder',
+        autonomyPreset: policyMeta?.autonomyPreset ?? 'guided',
       },
       workspaces: workspaceRows,
       stats: {
@@ -1643,7 +1663,29 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       createdAt: e.createdAt.toISOString(),
     }));
 
+    const activeSpecsCount = await db
+      .select({ id: specialists.id })
+      .from(specialists)
+      .where(and(eq(specialists.tenantId, sess.tenantId), eq(specialists.active, true)))
+      .limit(1);
+
+    const teamProfile = settings.teamProfile ?? 'solo_builder';
+    const autonomyPreset = settings.autonomyPreset ?? 'guided';
+    const behaviorPreview = buildPolicyBehaviorPreview({
+      settings,
+      teamProfile,
+      hasHqConfigured: Boolean(hqCfg?.endpointUrl),
+      hasSpecialists: activeSpecsCount.length > 0,
+    });
+
     return c.json({
+      posture: {
+        teamProfile,
+        autonomyPreset,
+        hasHqConfigured: Boolean(hqCfg?.endpointUrl),
+        hasSpecialists: activeSpecsCount.length > 0,
+      },
+      behaviorPreview,
       summary: {
         totalEscalations: allEscs.length,
         openEscalations: openCount,
@@ -1793,6 +1835,226 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       deploymentMode,
       activeRemoteSessions: noVncProxy.activeSessionCount(sess.tenantId),
       checks,
+    });
+  });
+
+  // Ergonomic Autonomy Presets, Team Profiles, Provider Templates & Live Behavior Simulator
+  app.get('/v1/cockpit/presets', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const { settings } = await engine.loadTenantPolicy(sess.tenantId);
+    const [hqCfg] = await db
+      .select({ endpointUrl: hqAgentConfigs.endpointUrl })
+      .from(hqAgentConfigs)
+      .where(eq(hqAgentConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    const activeSpecs = await db
+      .select({ id: specialists.id })
+      .from(specialists)
+      .where(and(eq(specialists.tenantId, sess.tenantId), eq(specialists.active, true)))
+      .limit(1);
+
+    const teamProfile = settings.teamProfile ?? 'solo_builder';
+    const autonomyPreset = settings.autonomyPreset ?? 'guided';
+
+    return c.json({
+      teamProfiles: TEAM_PROFILES,
+      autonomyPresets: AUTONOMY_PRESETS,
+      hqProviderPresets: HQ_PROVIDER_PRESETS,
+      sopTemplates: SOP_STARTER_TEMPLATES,
+      current: {
+        teamProfile,
+        autonomyPreset,
+        hasHqConfigured: Boolean(hqCfg?.endpointUrl),
+        hasSpecialists: activeSpecs.length > 0,
+      },
+      behaviorPreview: buildPolicyBehaviorPreview({
+        settings,
+        teamProfile,
+        hasHqConfigured: Boolean(hqCfg?.endpointUrl),
+        hasSpecialists: activeSpecs.length > 0,
+      }),
+    });
+  });
+
+  app.post('/v1/cockpit/presets/preview', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      teamProfile: TeamProfileSchema,
+      autonomyPreset: z.enum(['copilot', 'guided', 'delegated', 'full_autonomy']),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const { settings } = await engine.loadTenantPolicy(sess.tenantId);
+    const [hqCfg] = await db
+      .select({ endpointUrl: hqAgentConfigs.endpointUrl })
+      .from(hqAgentConfigs)
+      .where(eq(hqAgentConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    const activeSpecs = await db
+      .select({ id: specialists.id })
+      .from(specialists)
+      .where(and(eq(specialists.tenantId, sess.tenantId), eq(specialists.active, true)))
+      .limit(1);
+
+    const bundle = buildPresetPolicySettings({
+      teamProfile: parsed.data.teamProfile,
+      autonomyPreset: parsed.data.autonomyPreset,
+      timezone: settings.offHours.timezone,
+    });
+
+    const previewSettings = {
+      ...settings,
+      teamProfile: parsed.data.teamProfile,
+      autonomyPreset: parsed.data.autonomyPreset,
+      ...bundle.policy,
+      offHours: bundle.offHours,
+      vaultAccessMode: bundle.vault.accessMode,
+      vaultHumanOnlyDomains: bundle.vault.humanOnlyDomains,
+    };
+
+    return c.json({
+      policy: bundle.policy,
+      vault: bundle.vault,
+      offHours: bundle.offHours,
+      starterSopsCount: bundle.starterSops.length,
+      behaviorPreview: buildPolicyBehaviorPreview({
+        settings: previewSettings,
+        teamProfile: parsed.data.teamProfile,
+        hasHqConfigured: Boolean(hqCfg?.endpointUrl),
+        hasSpecialists: activeSpecs.length > 0,
+      }),
+    });
+  });
+
+  app.post('/v1/cockpit/presets/apply', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      teamProfile: TeamProfileSchema.optional(),
+      autonomyPreset: z.enum(['copilot', 'guided', 'delegated', 'full_autonomy']),
+      installStarterSops: z.boolean().default(true),
+      timezone: z.string().min(1).max(64).optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const { tenant, settings } = await engine.loadTenantPolicy(sess.tenantId);
+    const nextTeamProfile = parsed.data.teamProfile ?? settings.teamProfile ?? 'solo_builder';
+    const bundle = buildPresetPolicySettings({
+      teamProfile: nextTeamProfile,
+      autonomyPreset: parsed.data.autonomyPreset,
+      timezone: parsed.data.timezone ?? tenant.offHoursConfig.timezone ?? 'UTC',
+    });
+
+    const stamp = now();
+    await db
+      .update(tenantPolicySettings)
+      .set({
+        teamProfile: nextTeamProfile,
+        autonomyPreset: parsed.data.autonomyPreset,
+        ...bundle.policy,
+        updatedAt: stamp,
+      })
+      .where(eq(tenantPolicySettings.tenantId, sess.tenantId));
+
+    await db
+      .update(vaultConfigs)
+      .set({
+        accessMode: bundle.vault.accessMode,
+        humanOnlyDomains: bundle.vault.humanOnlyDomains,
+        updatedAt: stamp,
+      })
+      .where(eq(vaultConfigs.tenantId, sess.tenantId));
+
+    await db
+      .update(tenants)
+      .set({
+        offHoursConfig: bundle.offHours,
+        updatedAt: stamp,
+      })
+      .where(eq(tenants.id, sess.tenantId));
+
+    let appliedSopsCount = 0;
+    if (parsed.data.installStarterSops) {
+      for (const sop of bundle.starterSops) {
+        await db
+          .insert(standingSops)
+          .values({
+            tenantId: sess.tenantId,
+            slug: sop.slug,
+            title: sop.title,
+            bodyMarkdown: sop.bodyMarkdown,
+            tags: sop.tags,
+            active: true,
+            updatedAt: stamp,
+          })
+          .onConflictDoUpdate({
+            target: [standingSops.tenantId, standingSops.slug],
+            set: {
+              title: sop.title,
+              bodyMarkdown: sop.bodyMarkdown,
+              tags: sop.tags,
+              active: true,
+              updatedAt: stamp,
+            },
+          });
+        appliedSopsCount += 1;
+      }
+    }
+
+    await appendAuditEntry(db, {
+      tenantId: sess.tenantId,
+      eventType: 'autonomy_preset.applied',
+      actorKind: 'owner',
+      actorId: sess.userId,
+      payload: {
+        teamProfile: nextTeamProfile,
+        autonomyPreset: parsed.data.autonomyPreset,
+        hqSingleSpendCapCents: bundle.policy.hqSingleSpendCapCents,
+        hqDailySpendCapCents: bundle.policy.hqDailySpendCapCents,
+        hqCanActOnScreen: bundle.policy.hqCanActOnScreen,
+        hqCanBlindFillVault: bundle.policy.hqCanBlindFillVault,
+        appliedSopsCount,
+      },
+    });
+
+    coordinator.emitTenantEvent(sess.tenantId, 'policy.updated', {
+      teamProfile: nextTeamProfile,
+      autonomyPreset: parsed.data.autonomyPreset,
+    });
+
+    const refreshed = await engine.loadTenantPolicy(sess.tenantId);
+    const [hqCfg] = await db
+      .select({ endpointUrl: hqAgentConfigs.endpointUrl })
+      .from(hqAgentConfigs)
+      .where(eq(hqAgentConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    const activeSpecs = await db
+      .select({ id: specialists.id })
+      .from(specialists)
+      .where(and(eq(specialists.tenantId, sess.tenantId), eq(specialists.active, true)))
+      .limit(1);
+
+    return c.json({
+      ok: true,
+      teamProfile: nextTeamProfile,
+      autonomyPreset: parsed.data.autonomyPreset,
+      appliedSopsCount,
+      behaviorPreview: buildPolicyBehaviorPreview({
+        settings: refreshed.settings,
+        teamProfile: nextTeamProfile,
+        hasHqConfigured: Boolean(hqCfg?.endpointUrl),
+        hasSpecialists: activeSpecs.length > 0,
+      }),
     });
   });
 
@@ -2334,6 +2596,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
 
   const UpdateTenantPolicySchema = z.object({
     ownerDisplayName: z.string().min(1).max(64).optional(),
+    teamProfile: TeamProfileSchema.optional(),
+    autonomyPreset: AutonomyPresetSchema.optional(),
     offHoursConfig: OffHoursConfigSchema.optional(),
     hqEnabled: z.boolean().optional(),
     hqCanActOnScreen: z.boolean().optional(),
@@ -2355,7 +2619,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     const parsed = UpdateTenantPolicySchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
 
-    const { ownerDisplayName, offHoursConfig, allowedRfbHosts, ...policyFields } = parsed.data;
+    const { ownerDisplayName, offHoursConfig, allowedRfbHosts, autonomyPreset, ...policyFields } =
+      parsed.data;
     if (allowedRfbHosts && !allowPrivateOutbound) {
       for (const entry of allowedRfbHosts) {
         const hostOnly = entry.split('/')[0] ?? '';
@@ -2379,8 +2644,13 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         .where(eq(tenants.id, sess.tenantId));
     }
 
+    const manualPolicyTouched = Object.keys(policyFields).some((k) => k !== 'teamProfile');
+    const resolvedAutonomyPreset =
+      autonomyPreset ?? (manualPolicyTouched ? ('custom' as const) : undefined);
+
     const updateSet = {
       ...policyFields,
+      ...(resolvedAutonomyPreset !== undefined ? { autonomyPreset: resolvedAutonomyPreset } : {}),
       ...(allowedRfbHosts !== undefined ? { allowedRfbHosts } : {}),
     };
     if (Object.keys(updateSet).length > 0) {
