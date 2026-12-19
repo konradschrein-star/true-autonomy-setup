@@ -18,7 +18,11 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
   let pgClient: PGlite;
   let runtime: ServerRuntime;
   const telegramCalls: EscalationNotificationPayload[] = [];
+  const telegramTextCalls: string[] = [];
+  const telegramAckCalls: { callbackQueryId: string; text: string }[] = [];
+  const telegramEditCalls: { messageId: string; htmlText: string }[] = [];
   const barkCalls: EscalationNotificationPayload[] = [];
+  let nextTgMsgId = 9000;
   let hqMockDecision: HqDecisionInput = {
     action: 'resolve',
     directiveType: 'approved',
@@ -27,7 +31,11 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
 
   beforeEach(async () => {
     telegramCalls.length = 0;
+    telegramTextCalls.length = 0;
+    telegramAckCalls.length = 0;
+    telegramEditCalls.length = 0;
     barkCalls.length = 0;
+    nextTgMsgId = 9000;
     hqMockDecision = {
       action: 'resolve',
       directiveType: 'approved',
@@ -41,7 +49,18 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     const fakeChannels: ChannelDispatcher = {
       async sendTelegram(_cfg, payload) {
         telegramCalls.push(payload);
+        nextTgMsgId += 1;
+        return { ok: true, channel: 'telegram', status: 200, messageId: String(nextTgMsgId) };
+      },
+      async sendTelegramText(_cfg, htmlText) {
+        telegramTextCalls.push(htmlText);
         return { ok: true, channel: 'telegram', status: 200 };
+      },
+      async answerTelegramCallback(_botToken, callbackQueryId, text) {
+        telegramAckCalls.push({ callbackQueryId, text });
+      },
+      async editTelegramMessage(_botToken, _chatId, messageId, htmlText) {
+        telegramEditCalls.push({ messageId, htmlText });
       },
       async sendBark(_cfg, payload) {
         barkCalls.push(payload);
@@ -561,5 +580,230 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
       }),
     });
     expect(secondSignup.status).toBe(403);
+  });
+
+  it('supports Telegram reply-to-message resolution, /status, skill-matched specialist routing, portal escalate-to-owner, live adapter tests, team members, and rate limits', async () => {
+    const { sessionToken, tenant, apiKey } = await signupAndCreateApiKey('Alex');
+
+    // Configure Telegram channel and capture authenticated webhookSecret
+    const tgRes = await runtime.app.request('/v1/cockpit/channels', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'telegram',
+        label: 'Owner TG',
+        config: { botToken: 'fake-bot', chatId: '555123' },
+      }),
+    });
+    const { webhookSecret } = (await tgRes.json()) as { webhookSecret: string };
+
+    // 1. Skill-matched specialist routing: Accountant listed first, Google VA listed second
+    const accountantRes = await runtime.app.request('/v1/cockpit/specialists', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        displayName: 'Tax CPA',
+        email: 'tax@example.com',
+        trustTier: 'vetted_contractor',
+        skills: ['accounting', 'tax'],
+        slaMinutes: 15,
+      }),
+    });
+    const { specialist: accountant } = (await accountantRes.json()) as { specialist: { id: string } };
+
+    const googleVaRes = await runtime.app.request('/v1/cockpit/specialists', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        displayName: 'Google Auth VA',
+        email: 'authva@example.com',
+        trustTier: 'vetted_contractor',
+        skills: ['google_signin', 'captcha'],
+        slaMinutes: 30,
+      }),
+    });
+    const { specialist: googleVa } = (await googleVaRes.json()) as { specialist: { id: string } };
+
+    // Google login_required -> must select Google Auth VA despite Accountant having shorter SLA & appearing first!
+    const googleReq = await runtime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'skill-match-google-1',
+        kind: 'login_required',
+        urgency: 'high',
+        summary: 'Google Sign-In required on browser session',
+        login_context: { target_domain: 'accounts.google.com', provider: 'google' },
+        remote_session: { mode: 'novnc', rfb_host: '127.0.0.1', rfb_port: 16030 },
+        wait_seconds: 0,
+      }),
+    });
+    expect(googleReq.status).toBe(201);
+    const { request_id: googleEscId } = (await googleReq.json()) as { request_id: string };
+    await new Promise((r) => setTimeout(r, 60));
+
+    const listRes = await runtime.app.request('/v1/cockpit/escalations', {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    const listData = (await listRes.json()) as {
+      escalations: { id: string; assignedSpecialistId: string | null }[];
+    };
+    const googleRow = listData.escalations.find((e) => e.id === googleEscId);
+    expect(googleRow?.assignedSpecialistId).toBe(googleVa.id);
+
+    // 2. Owner explicitly reassigns to Tax CPA via /v1/cockpit/escalations/:id/assign
+    const assignRes = await runtime.app.request(`/v1/cockpit/escalations/${googleEscId}/assign`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ specialistId: accountant.id }),
+    });
+    expect(assignRes.status).toBe(200);
+    const assigned = (await assignRes.json()) as { portalUrl: string };
+    expect(assigned.portalUrl).toContain('/portal/');
+    const assignedToken = assigned.portalUrl.split('/portal/')[1]!;
+
+    // 3. Specialist clicks "Escalate to owner" from portal -> severs session & alerts Owner on Telegram!
+    const tgCountBefore = telegramCalls.length;
+    const escOwnerRes = await runtime.app.request(`/v1/portal/${assignedToken}/escalate-to-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Account requires hardware security key.' }),
+    });
+    expect(escOwnerRes.status).toBe(200);
+    const escOwnerBody = (await escOwnerRes.json()) as { status: string };
+    expect(escOwnerBody.status).toBe('awaiting_owner');
+    expect(telegramCalls.length).toBe(tgCountBefore + 1);
+    const ownerAlertMsgId = String(nextTgMsgId);
+
+    // 4. GET /v1/auth/me returns live stats for Cockpit header
+    const meRes = await runtime.app.request('/v1/auth/me', {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    const meJson = (await meRes.json()) as {
+      stats: { openEscalations: number; awaitingOwner: number; activeRemoteSessions: number };
+    };
+    expect(meJson.stats.openEscalations).toBe(1);
+    expect(meJson.stats.awaitingOwner).toBe(1);
+
+    // 5. Telegram /status command replies with workspace status
+    const statusRes = await runtime.app.request(`/v1/webhooks/telegram/${tenant.slug}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+      },
+      body: JSON.stringify({ message: { chat: { id: 555123 }, text: '/status' } }),
+    });
+    expect(statusRes.status).toBe(200);
+    expect(telegramTextCalls.some((t) => t.includes('Open escalations'))).toBe(true);
+
+    // 6. Owner replies directly to the Telegram alert message -> issues resume_with_instructions!
+    const replyRes = await runtime.app.request(`/v1/webhooks/telegram/${tenant.slug}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+      },
+      body: JSON.stringify({
+        message: {
+          chat: { id: 555123 },
+          text: 'Use backup workspace account B instead.',
+          reply_to_message: { message_id: Number(ownerAlertMsgId) },
+        },
+      }),
+    });
+    expect(replyRes.status).toBe(200);
+    const replyJson = (await replyRes.json()) as { action: string; escalationId: string };
+    expect(replyJson.action).toBe('reply_resolved');
+    expect(replyJson.escalationId).toBe(googleEscId);
+
+    const workerPoll = (await (
+      await runtime.app.request(`/v1/owner/requests/${googleEscId}`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      })
+    ).json()) as { status: string; directive?: { type: string; message: string } };
+    expect(workerPoll.status).toBe('directive_ready');
+    expect(workerPoll.directive?.type).toBe('resume_with_instructions');
+    expect(workerPoll.directive?.message).toBe('Use backup workspace account B instead.');
+
+    // 7. Live dry-run HQ Supervisor & Vault tests
+    await runtime.app.request('/v1/cockpit/hq-config', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        adapterKind: 'model_api',
+        provider: 'openai_compatible',
+        endpointUrl: 'https://api.openai.com/v1',
+        modelName: 'gpt-5-mini',
+      }),
+    });
+    const hqTestRes = await runtime.app.request('/v1/cockpit/hq-config/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(hqTestRes.status).toBe(200);
+    const hqTestJson = (await hqTestRes.json()) as { ok: boolean; action: string };
+    expect(hqTestJson.ok).toBe(true);
+    expect(hqTestJson.action).toBe('resolve');
+
+    const vaultTestRes = await runtime.app.request('/v1/cockpit/vault-config/test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(vaultTestRes.status).toBe(200);
+    const vaultTestJson = (await vaultTestRes.json()) as { ok: boolean; blockedCards: number };
+    expect(vaultTestJson.ok).toBe(true);
+    expect(vaultTestJson.blockedCards).toBe(0);
+
+    // 8. Cockpit Team Members (core_ops) CRUD
+    const addMemRes = await runtime.app.request('/v1/cockpit/members', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'shift-ops@example.com',
+        displayName: 'Shift Ops',
+        password: 'StrongPassword!2',
+        role: 'core_ops',
+      }),
+    });
+    expect(addMemRes.status).toBe(201);
+    const { member } = (await addMemRes.json()) as { member: { userId: string } };
+
+    const listMemRes = await runtime.app.request('/v1/cockpit/members', {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    const listMemJson = (await listMemRes.json()) as { members: { userId: string }[] };
+    expect(listMemJson.members.length).toBe(2);
+
+    const delMemRes = await runtime.app.request(`/v1/cockpit/members/${member.userId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(delMemRes.status).toBe(200);
+
+    // 9. Sliding-window rate limiter enforces 429 on excessive login attempts
+    const limitedRuntime = createServerRuntime({
+      db: createPgliteDb(pgClient),
+      masterKekHex: generateMasterKekHex(),
+      sessionSecret: 'test-session-secret-with-at-least-32-chars',
+      publicBaseUrl: 'http://localhost:7941',
+      publicApiUrl: 'http://localhost:7940',
+      rateLimitOverrides: { authMax: 2, windowMs: 60_000 },
+    });
+    for (let i = 0; i < 2; i++) {
+      const r = await limitedRuntime.app.request('/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'nobody@example.com', password: 'wrong' }),
+      });
+      expect(r.status).toBe(401);
+    }
+    const throttled = await limitedRuntime.app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'nobody@example.com', password: 'wrong' }),
+    });
+    expect(throttled.status).toBe(429);
+    expect(throttled.headers.get('retry-after')).toBeTruthy();
   });
 });

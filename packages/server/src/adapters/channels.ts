@@ -36,11 +36,15 @@ export interface ChannelResult {
   ok: boolean;
   channel: string;
   status?: number;
+  messageId?: string;
   error?: string;
 }
 
 export interface ChannelDispatcher {
   sendTelegram(config: TelegramConfig, payload: EscalationNotificationPayload): Promise<ChannelResult>;
+  sendTelegramText?(config: TelegramConfig, htmlText: string): Promise<ChannelResult>;
+  answerTelegramCallback?(botToken: string, callbackQueryId: string, text: string): Promise<void>;
+  editTelegramMessage?(botToken: string, chatId: string, messageId: string, htmlText: string): Promise<void>;
   sendBark(config: BarkConfig, payload: EscalationNotificationPayload): Promise<ChannelResult>;
   sendResendEmail(
     config: ResendConfig,
@@ -112,6 +116,39 @@ export function createLiveChannelDispatcher(
         if (!res.ok) {
           return { ok: false, channel: 'telegram', status: res.status, error: await res.text() };
         }
+        const json = (await res.json().catch(() => null)) as {
+          result?: { message_id?: number | string };
+        } | null;
+        const messageId =
+          json?.result?.message_id !== undefined ? String(json.result.message_id) : undefined;
+        return { ok: true, channel: 'telegram', status: res.status, messageId };
+      } catch (err) {
+        return {
+          ok: false,
+          channel: 'telegram',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+
+    async sendTelegramText(config, htmlText) {
+      try {
+        const res = await fetchImpl(
+          `https://api.telegram.org/bot${config.botToken}/sendMessage`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: config.chatId,
+              text: htmlText,
+              parse_mode: 'HTML',
+            }),
+            signal: AbortSignal.timeout(10000),
+          },
+        );
+        if (!res.ok) {
+          return { ok: false, channel: 'telegram', status: res.status, error: `HTTP ${res.status}` };
+        }
         return { ok: true, channel: 'telegram', status: res.status };
       } catch (err) {
         return {
@@ -119,6 +156,38 @@ export function createLiveChannelDispatcher(
           channel: 'telegram',
           error: err instanceof Error ? err.message : String(err),
         };
+      }
+    },
+
+    async answerTelegramCallback(botToken, callbackQueryId, text) {
+      try {
+        await fetchImpl(`https://api.telegram.org/bot${botToken}/answerCallbackQuery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch {
+        // Best-effort UI ack
+      }
+    },
+
+    async editTelegramMessage(botToken, chatId, messageId, htmlText) {
+      try {
+        await fetchImpl(`https://api.telegram.org/bot${botToken}/editMessageText`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            message_id: Number(messageId) || messageId,
+            text: htmlText,
+            parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: [] },
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch {
+        // Best-effort message cleanup
       }
     },
 

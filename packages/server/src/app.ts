@@ -13,6 +13,7 @@ import {
   generateToken,
   hashPassword,
   hqAgentConfigs,
+  isWithinOffHours,
   normalizeDomain,
   OffHoursConfigSchema,
   PolicyRuleActionSchema,
@@ -22,6 +23,7 @@ import {
   sha256Hex,
   specialists,
   standingSops,
+  telegramMessageLinks,
   tenantMemberships,
   tenantPolicySettings,
   tenants,
@@ -33,12 +35,13 @@ import {
   verificationInboxes,
   verifyAuditChain,
   verifyPassword,
+  type EscalationRow,
   type PolicyEnvelope,
   type TrueAutonomyDb,
   type VaultAdapter,
   type VerificationInboxAdapter,
 } from '@true-autonomy/core';
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { z } from 'zod';
@@ -61,6 +64,7 @@ import {
 import { InMemoryScheduler, type JobScheduler } from './jobs/scheduler.js';
 import { mountNoVncAssets } from './novnc/novnc-assets.js';
 import { ManagedNoVncProxy } from './novnc/novnc-proxy.js';
+import { createRateLimiter } from './security/rate-limit.js';
 import { assertSafeOutboundUrl, isPrivateOrMetadataHost } from './security/url-guard.js';
 import { TriageCoordinator } from './triage/triage-coordinator.js';
 
@@ -74,6 +78,11 @@ export interface ServerAppOptions {
   noVncAssetsDir?: string;
   deploymentMode?: 'multi_tenant' | 'self_hosted';
   allowLocalVaultBridge?: boolean;
+  rateLimitOverrides?: {
+    authMax?: number;
+    portalMax?: number;
+    windowMs?: number;
+  };
   hqAdapter?: HqAgentAdapter;
   channels?: ChannelDispatcher;
   vaultAdapter?: VaultAdapter;
@@ -91,6 +100,10 @@ export interface ServerRuntime {
   vaultBroker: VaultBroker;
   inboundInbox: PostgresVerificationInbox;
   scheduler: JobScheduler;
+}
+
+function escapeTgHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function bearerToken(authHeader: string | undefined): string | null {
@@ -190,6 +203,32 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowHeaders: ['Content-Type', 'Authorization', 'Mcp-Session-Id', 'MCP-Protocol-Version'],
       credentials: true,
+    }),
+  );
+
+  // Brute-force protection on public auth and zero-login portal routes
+  app.use(
+    '/v1/auth/login',
+    createRateLimiter({
+      keyPrefix: 'auth_login',
+      windowMs: options.rateLimitOverrides?.windowMs ?? 5 * 60 * 1000,
+      maxRequests: options.rateLimitOverrides?.authMax ?? 40,
+    }),
+  );
+  app.use(
+    '/v1/auth/signup',
+    createRateLimiter({
+      keyPrefix: 'auth_signup',
+      windowMs: options.rateLimitOverrides?.windowMs ?? 5 * 60 * 1000,
+      maxRequests: options.rateLimitOverrides?.authMax ?? 20,
+    }),
+  );
+  app.use(
+    '/v1/portal/*',
+    createRateLimiter({
+      keyPrefix: 'portal',
+      windowMs: options.rateLimitOverrides?.windowMs ?? 60 * 1000,
+      maxRequests: options.rateLimitOverrides?.portalMax ?? 120,
     }),
   );
 
@@ -395,6 +434,24 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       .limit(1);
     if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
 
+    const openRows = await db
+      .select({ status: escalations.status })
+      .from(escalations)
+      .where(
+        and(
+          eq(escalations.tenantId, sess.tenantId),
+          inArray(escalations.status, [
+            'open',
+            'triaging',
+            'hq_acting',
+            'awaiting_specialist',
+            'awaiting_owner',
+            'awaiting_handback_review',
+          ]),
+        ),
+      );
+    const awaitingOwner = openRows.filter((r) => r.status === 'awaiting_owner').length;
+
     return c.json({
       session: sess,
       tenant: {
@@ -405,6 +462,12 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         killSwitchActive: tenant.killSwitchActive,
         killSwitchReason: tenant.killSwitchReason,
         offHoursConfig: tenant.offHoursConfig,
+      },
+      stats: {
+        openEscalations: openRows.length,
+        awaitingOwner,
+        activeRemoteSessions: noVncProxy.activeSessionCount(sess.tenantId),
+        offHoursActive: isWithinOffHours(tenant.offHoursConfig, now()),
       },
     });
   });
@@ -1015,6 +1078,39 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     }
   });
 
+  app.post('/v1/portal/:portalToken/escalate-to-owner', async (c) => {
+    const loaded = await loadPortalSession(c.req.param('portalToken'));
+    if (!loaded) return c.json({ error: 'Portal link invalid.' }, 404);
+    const { session, escalation, tenant } = loaded;
+
+    if (!isRemoteSessionActive(session, tenant)) {
+      return c.json({ error: 'Session already closed.' }, 410);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim().length > 0
+        ? body.reason.trim().slice(0, 2000)
+        : 'Specialist escalated this task to Owner from portal.';
+
+    try {
+      const result = await engine.escalatePortalToOwner(
+        tenant.id,
+        escalation.id,
+        escalation.assignedSpecialistId ?? 'portal_helper',
+        reason,
+      );
+      noVncProxy.revokeSessions(result.revokedSessionIds, 'escalated_to_owner');
+      await coordinator.dispatchToOwner(result.escalation, null, null, tenant.ownerDisplayName);
+      return c.json({ ok: true, status: result.escalation.status });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Unable to escalate to Owner.' },
+        409,
+      );
+    }
+  });
+
   // ===========================================================================
   // Privileged Self-Hosted HQ Runner Callbacks (/v1/hq-runner/*)
   // ===========================================================================
@@ -1422,6 +1518,83 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     });
   });
 
+  // Owner assign/reassign an open escalation directly to a chosen active Specialist
+  app.post('/v1/cockpit/escalations/:id/assign', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid escalation ID' }, 400);
+
+    const bodySchema = z.object({ specialistId: z.string().uuid() });
+    const parsed = bodySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [esc] = await db
+      .select()
+      .from(escalations)
+      .where(and(eq(escalations.tenantId, sess.tenantId), eq(escalations.id, idParsed.data)))
+      .limit(1);
+    const [spec] = await db
+      .select()
+      .from(specialists)
+      .where(
+        and(
+          eq(specialists.tenantId, sess.tenantId),
+          eq(specialists.id, parsed.data.specialistId),
+          eq(specialists.active, true),
+        ),
+      )
+      .limit(1);
+
+    if (!tenant || !esc) return c.json({ error: 'Escalation not found.' }, 404);
+    if (!spec) return c.json({ error: 'Active specialist not found.' }, 404);
+
+    try {
+      const [session] = await db
+        .select()
+        .from(remoteSessions)
+        .where(
+          and(
+            eq(remoteSessions.tenantId, sess.tenantId),
+            eq(remoteSessions.escalationId, esc.id),
+          ),
+        )
+        .limit(1);
+
+      let portalToken: string | null = null;
+      if (session && isRemoteSessionActive(session, tenant)) {
+        const rotated = await engine.rotatePortalToken(sess.tenantId, esc.id);
+        if (rotated) {
+          noVncProxy.revokeSession(rotated.sessionId, 'reassigned_to_specialist');
+          portalToken = rotated.portalToken;
+        }
+      }
+
+      const assigned = await coordinator.assignAndNotifySpecialist(
+        esc,
+        spec,
+        session ?? null,
+        portalToken,
+        tenant.ownerDisplayName,
+      );
+
+      return c.json({
+        ok: true,
+        escalation: assigned,
+        specialist: { id: spec.id, displayName: spec.displayName },
+        portalUrl: portalToken ? `${publicBaseUrl}/portal/${portalToken}` : null,
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Unable to assign specialist.' },
+        409,
+      );
+    }
+  });
+
   // 1-click Dry-Run Escalation Simulator (verify Telegram, Bark, Policy Gate, & Portal)
   app.post('/v1/cockpit/simulate', async (c) => {
     const auth = await authenticateCockpit(c);
@@ -1505,6 +1678,11 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     const sess = auth.sess;
 
     const { tenant, settings } = await engine.loadTenantPolicy(sess.tenantId);
+    const [policyRow] = await db
+      .select({ allowedRfbHosts: tenantPolicySettings.allowedRfbHosts })
+      .from(tenantPolicySettings)
+      .where(eq(tenantPolicySettings.tenantId, sess.tenantId))
+      .limit(1);
     const [hqCfg] = await db
       .select()
       .from(hqAgentConfigs)
@@ -1585,7 +1763,10 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         killSwitchReason: tenant.killSwitchReason,
         offHoursConfig: tenant.offHoursConfig,
       },
-      policy: settings,
+      policy: {
+        ...settings,
+        allowedRfbHosts: policyRow?.allowedRfbHosts ?? [],
+      },
       hqConfig: hqCfg
         ? {
             adapterKind: hqCfg.adapterKind,
@@ -1801,6 +1982,247 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         },
       });
 
+    return c.json({ ok: true });
+  });
+
+  // Live HQ Supervisor dry-run connectivity test (does not persist an escalation)
+  app.post('/v1/cockpit/hq-config/test', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [hqCfg] = await db
+      .select()
+      .from(hqAgentConfigs)
+      .where(eq(hqAgentConfigs.tenantId, sess.tenantId))
+      .limit(1);
+    if (!tenant || !hqCfg || !hqCfg.endpointUrl) {
+      return c.json({ error: 'Configure and save an HQ Supervisor endpoint first.' }, 404);
+    }
+
+    try {
+      assertSafeOutboundUrl(hqCfg.endpointUrl, {
+        allowPrivateTargets: allowPrivateOutbound,
+        label: 'HQ endpointUrl',
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Invalid HQ endpoint URL' }, 400);
+    }
+
+    const started = Date.now();
+    const syntheticEscalation = {
+      id: '00000000-0000-0000-0000-000000000000',
+      tenantId: tenant.id,
+      apiKeyId: '00000000-0000-0000-0000-000000000000',
+      idempotencyKey: 'hq-connectivity-test',
+      kind: 'clarification',
+      urgency: 'normal',
+      status: 'hq_acting',
+      summary: 'Dry-run connectivity probe: reply with resolve/approved and a brief acknowledgement.',
+      contextJson: { details: 'Connectivity test from True Autonomy Cockpit.' },
+      requestedSpendCents: 0,
+      irreversible: false,
+      targetDomain: null,
+      loginProvider: null,
+      refusalReason: null,
+      policyEnvelopeJson: {
+        killSwitchHalted: false,
+        hardDenied: false,
+        allowedTiers: ['hq_agent', 'specialist', 'owner'],
+        startingTier: 'hq_agent',
+        allowedDirectives: ['approved', 'resume_with_instructions', 'terminate_task'],
+        maxSpendCents: 0,
+        hqMaxSpendCents: 0,
+        specialistMaxSpendCents: 0,
+        allowHqScreenAction: false,
+        allowHqBlindFill: false,
+        allowUnmanagedRemoteLinkForSpecialist: false,
+        requireHandbackRevalidation: true,
+        offHoursActive: false,
+        allowBarkCriticalOverride: false,
+        ttlSeconds: 300,
+        reasons: [],
+      } as PolicyEnvelope,
+      assignedTier: 'hq_agent',
+      assignedSpecialistId: null,
+      resolvedByTier: null,
+      resolvedByActorId: null,
+      directiveType: null,
+      directiveChosenOption: null,
+      directiveMessage: null,
+      directiveData: null,
+      callbackWebhookUrl: null,
+      expiresAt: new Date(now().getTime() + 300_000),
+      resolvedAt: null,
+      createdAt: now(),
+      updatedAt: now(),
+    } as EscalationRow;
+
+    const decision = await hqAdapter.evaluate(
+      {
+        escalation: syntheticEscalation,
+        envelope: syntheticEscalation.policyEnvelopeJson as PolicyEnvelope,
+        ownerDisplayName: tenant.ownerDisplayName,
+        standingSops: [],
+      },
+      {
+        adapterKind: hqCfg.adapterKind as 'model_api' | 'external_runner',
+        provider: hqCfg.provider,
+        endpointUrl: hqCfg.endpointUrl,
+        modelName: hqCfg.modelName,
+        apiKey: hqCfg.credentialsEnc
+          ? decryptTenantSecret(hqCfg.credentialsEnc, tenant.encryptedDek, masterKekHex)
+          : undefined,
+        timeoutSeconds: Math.min(20, hqCfg.timeoutSeconds),
+      },
+    );
+
+    const latencyMs = Date.now() - started;
+    const failed =
+      decision.action === 'escalate_to_owner' &&
+      /(failed|returned HTTP|error|not configured|validation|non-JSON|invalid JSON)/i.test(
+        decision.message,
+      );
+
+    return c.json(
+      {
+        ok: !failed,
+        latencyMs,
+        action: decision.action,
+        directiveType: decision.directiveType ?? null,
+        message: decision.message,
+      },
+      failed ? 502 : 200,
+    );
+  });
+
+  // Live Vault connectivity & card-block check (returns metadata counts only, zero secrets)
+  app.post('/v1/cockpit/vault-config/test', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const [vaultCfg] = await db
+      .select()
+      .from(vaultConfigs)
+      .where(eq(vaultConfigs.tenantId, sess.tenantId))
+      .limit(1);
+
+    const started = Date.now();
+    try {
+      const rawItems = await vaultAdapter.listItems(sess.tenantId);
+      const blockedCards = rawItems.filter((i) => i.itemType === 'card').length;
+      const permittedOwner = await vaultBroker.listPermittedItems(sess.tenantId, 'owner');
+      const permittedHq = await vaultBroker.listPermittedItems(sess.tenantId, 'hq_agent');
+      return c.json({
+        ok: true,
+        adapterKind: vaultCfg?.adapterKind ?? 'builtin_vault',
+        latencyMs: Date.now() - started,
+        totalItems: rawItems.length,
+        blockedCards,
+        permittedForOwner: permittedOwner.length,
+        permittedForHq: permittedHq.length,
+      });
+    } catch (err) {
+      return c.json(
+        {
+          ok: false,
+          adapterKind: vaultCfg?.adapterKind ?? 'builtin_vault',
+          latencyMs: Date.now() - started,
+          error: err instanceof Error ? err.message : 'Vault connection test failed.',
+        },
+        502,
+      );
+    }
+  });
+
+  // Workspace Team Members (Owner can invite/remove `core_ops` operators)
+  app.get('/v1/cockpit/members', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+
+    const rows = await db
+      .select({
+        userId: tenantMemberships.userId,
+        role: tenantMemberships.role,
+        createdAt: tenantMemberships.createdAt,
+        email: users.email,
+        displayName: users.displayName,
+      })
+      .from(tenantMemberships)
+      .innerJoin(users, eq(users.id, tenantMemberships.userId))
+      .where(eq(tenantMemberships.tenantId, auth.sess.tenantId));
+
+    return c.json({ members: rows });
+  });
+
+  app.post('/v1/cockpit/members', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      email: z.string().email(),
+      displayName: z.string().min(1).max(100),
+      password: z.string().min(8).max(128),
+      role: z.enum(['core_ops', 'owner']).default('core_ops'),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const email = parsed.data.email.trim().toLowerCase();
+    const existing = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    if (existing[0]) {
+      return c.json({ error: 'A user account with this email already exists.' }, 409);
+    }
+
+    const [createdUser] = await db
+      .insert(users)
+      .values({
+        email,
+        displayName: parsed.data.displayName.trim(),
+        passwordHash: hashPassword(parsed.data.password),
+      })
+      .returning();
+
+    await db.insert(tenantMemberships).values({
+      tenantId: sess.tenantId,
+      userId: createdUser!.id,
+      role: parsed.data.role,
+    });
+
+    return c.json(
+      {
+        member: {
+          userId: createdUser!.id,
+          email: createdUser!.email,
+          displayName: createdUser!.displayName,
+          role: parsed.data.role,
+        },
+      },
+      201,
+    );
+  });
+
+  app.delete('/v1/cockpit/members/:userId', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+    const targetUserId = c.req.param('userId');
+
+    if (targetUserId === sess.userId) {
+      return c.json({ error: 'You cannot remove your own Owner membership.' }, 400);
+    }
+
+    await db
+      .delete(tenantMemberships)
+      .where(
+        and(
+          eq(tenantMemberships.tenantId, sess.tenantId),
+          eq(tenantMemberships.userId, targetUserId),
+        ),
+      );
     return c.json({ ok: true });
   });
 
@@ -2363,8 +2785,18 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     }
 
     const update = (await c.req.json().catch(() => ({}))) as {
-      message?: { chat?: { id?: string | number }; text?: string };
-      callback_query?: { from?: { id?: string | number }; message?: { chat?: { id?: string | number } }; data?: string };
+      message?: {
+        message_id?: string | number;
+        chat?: { id?: string | number };
+        text?: string;
+        reply_to_message?: { message_id?: string | number };
+      };
+      callback_query?: {
+        id?: string;
+        from?: { id?: string | number };
+        message?: { message_id?: string | number; chat?: { id?: string | number }; text?: string };
+        data?: string;
+      };
     };
 
     const chatId = String(
@@ -2374,8 +2806,59 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       return c.json({ ok: true, ignored: true });
     }
 
-    // Emergency `/kill` command directly from Owner's Telegram!
     const text = update.message?.text?.trim() ?? '';
+
+    // `/status` & `/help` operational commands directly from Telegram
+    if (text === '/status' || text === '/help') {
+      if (text === '/help') {
+        await channels.sendTelegramText?.(
+          tgCfg,
+          [
+            `<b>True Autonomy Commands</b>`,
+            `• <code>/status</code> - Live queue & session counts`,
+            `• <code>/kill [reason]</code> - Emergency stop all operations`,
+            `• Reply directly to any alert card to send custom instructions to the waiting agent.`,
+          ].join('\n'),
+        );
+        return c.json({ ok: true, action: 'help' });
+      }
+      const openRows = await db
+        .select({ status: escalations.status })
+        .from(escalations)
+        .where(
+          and(
+            eq(escalations.tenantId, tenant.id),
+            inArray(escalations.status, [
+              'open',
+              'triaging',
+              'hq_acting',
+              'awaiting_specialist',
+              'awaiting_owner',
+              'awaiting_handback_review',
+            ]),
+          ),
+        );
+      const awaitingOwner = openRows.filter((r) => r.status === 'awaiting_owner').length;
+      const activeSessions = noVncProxy.activeSessionCount(tenant.id);
+      await channels.sendTelegramText?.(
+        tgCfg,
+        [
+          `<b>Workspace Status: ${escapeTgHtml(tenant.name)}</b>`,
+          `Kill Switch: <b>${tenant.killSwitchActive ? 'ARMED' : 'Normal'}</b>`,
+          `Open escalations: <b>${openRows.length}</b> (awaiting Owner: <b>${awaitingOwner}</b>)`,
+          `Active remote sessions: <b>${activeSessions}</b>`,
+        ].join('\n'),
+      );
+      return c.json({
+        ok: true,
+        action: 'status',
+        openEscalations: openRows.length,
+        awaitingOwner,
+        activeRemoteSessions: activeSessions,
+      });
+    }
+
+    // Emergency `/kill` command directly from Owner's Telegram!
     if (text === '/kill' || text.startsWith('/kill ')) {
       const reason = text.slice(5).trim() || 'Telegram /kill command';
       const killed = await engine.armKillSwitch(tenant.id, `telegram:${chatId}`, reason);
@@ -2385,11 +2868,55 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         const [esc] = await db.select().from(escalations).where(eq(escalations.id, escId)).limit(1);
         if (esc) coordinator.notifyResolved(esc, tenant.ownerDisplayName);
       }
+      await channels.sendTelegramText?.(
+        tgCfg,
+        `<b>KILL SWITCH ARMED</b>\nHalted escalations: ${killed.haltedEscalationIds.length}\nRevoked remote sessions: ${killed.revokedSessionIds.length}`,
+      );
       return c.json({ ok: true, action: 'kill_switch_armed', ...killed });
+    }
+
+    // Direct free-text reply to an escalation Telegram card -> issues `resume_with_instructions`
+    const replyToId = update.message?.reply_to_message?.message_id;
+    if (replyToId !== undefined && text.length > 0 && !text.startsWith('/')) {
+      const [link] = await db
+        .select()
+        .from(telegramMessageLinks)
+        .where(
+          and(
+            eq(telegramMessageLinks.tenantId, tenant.id),
+            eq(telegramMessageLinks.chatId, chatId),
+            eq(telegramMessageLinks.messageId, String(replyToId)),
+          ),
+        )
+        .limit(1);
+      if (link) {
+        try {
+          const resolved = await engine.resolveByOwner(
+            tenant.id,
+            link.escalationId,
+            `telegram:${chatId}`,
+            {
+              directiveType: 'resume_with_instructions',
+              message: text.slice(0, 4000),
+            },
+          );
+          noVncProxy.revokeSessions(resolved.revokedSessionIds, 'resolved_via_telegram_reply');
+          coordinator.notifyResolved(resolved.escalation, tenant.ownerDisplayName);
+          await channels.sendTelegramText?.(
+            tgCfg,
+            `<b>Sent to agent:</b> ${escapeTgHtml(resolved.escalation.summary.slice(0, 80))}`,
+          );
+          return c.json({ ok: true, action: 'reply_resolved', escalationId: link.escalationId });
+        } catch {
+          return c.json({ ok: true, alreadyResolved: true, escalationId: link.escalationId });
+        }
+      }
     }
 
     // Inline callback buttons (`ta:approve:<id>`, `ta:handled:<id>`, `ta:terminate:<id>`)
     const cbData = update.callback_query?.data ?? '';
+    const cbId = update.callback_query?.id;
+    const cbMsgId = update.callback_query?.message?.message_id;
     const cbMatch = cbData.match(/^ta:(approve|handled|terminate):([0-9a-f-]+)$/i);
     if (cbMatch) {
       const action = cbMatch[1]!;
@@ -2413,8 +2940,22 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         });
         noVncProxy.revokeSessions(resolved.revokedSessionIds, 'resolved_via_telegram');
         coordinator.notifyResolved(resolved.escalation, tenant.ownerDisplayName);
+        if (cbId) {
+          await channels.answerTelegramCallback?.(tgCfg.botToken, cbId, `Issued: ${chosen.directiveType}`);
+        }
+        if (cbMsgId !== undefined) {
+          await channels.editTelegramMessage?.(
+            tgCfg.botToken,
+            chatId,
+            String(cbMsgId),
+            `<b>[RESOLVED: ${chosen.directiveType}]</b>\n${escapeTgHtml(resolved.escalation.summary)}`,
+          );
+        }
         return c.json({ ok: true, action, escalationId });
       } catch {
+        if (cbId) {
+          await channels.answerTelegramCallback?.(tgCfg.botToken, cbId, 'Already resolved.');
+        }
         return c.json({ ok: true, alreadyResolved: true, escalationId });
       }
     }

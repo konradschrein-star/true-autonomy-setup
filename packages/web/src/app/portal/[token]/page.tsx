@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -52,7 +53,13 @@ export default function SpecialistPortalPage() {
   const [note, setNote] = useState('');
   const [statusMsg, setStatusMsg] = useState<{ text: string; tone: 'good' | 'bad' } | null>(null);
   const [doneStatus, setDoneStatus] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!token) return;
@@ -146,6 +153,34 @@ export default function SpecialistPortalPage() {
     }
   }
 
+  async function escalateToOwner() {
+    setBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await apiRequest<{ ok: true; status: string }>(
+        `/v1/portal/${encodeURIComponent(token)}/escalate-to-owner`,
+        {
+          method: 'POST',
+          auth: false,
+          body: JSON.stringify({
+            reason:
+              note.trim() ||
+              'Hit a wall requiring direct workspace owner intervention from the handoff portal.',
+          }),
+        },
+      );
+      setDoneStatus(res.status);
+      setEmbedUrl(null);
+    } catch (err) {
+      setStatusMsg({
+        text: err instanceof Error ? err.message : 'Unable to escalate to owner',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (error) {
     return (
       <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg)]">
@@ -190,6 +225,11 @@ export default function SpecialistPortalPage() {
     Boolean(embedUrl) &&
     portal.canUseVaultBlindFill !== false;
 
+  const remainingSec = Math.max(0, Math.floor((new Date(portal.expiresAt).getTime() - nowMs) / 1000));
+  const remMins = Math.floor(remainingSec / 60);
+  const remSecs = remainingSec % 60;
+  const totpCycleRemaining = 30 - (Math.floor(nowMs / 1000) % 30);
+
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--tx)]">
       <header className="border-b border-[var(--ln)] bg-[var(--s1)] px-4 py-3">
@@ -204,16 +244,24 @@ export default function SpecialistPortalPage() {
                 <span>Spend cap: {formatCents(portal.maxSpendCents)}</span>
                 <span className="inline-flex items-center gap-1">
                   <Clock className="h-3 w-3" />
-                  Expires {new Date(portal.expiresAt).toLocaleTimeString()}
+                  {remainingSec > 0
+                    ? `Expires in ${remMins}m ${String(remSecs).padStart(2, '0')}s`
+                    : 'Expired'}
                 </span>
               </div>
             </div>
           </div>
 
-          <Button variant="primary" size="sm" onClick={handBackToAi} disabled={busy}>
-            <CheckCircle2 className="h-4 w-4" />
-            Hand back to AI
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={escalateToOwner} disabled={busy}>
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Escalate to owner
+            </Button>
+            <Button variant="primary" size="sm" onClick={handBackToAi} disabled={busy}>
+              <CheckCircle2 className="h-4 w-4" />
+              Hand back to AI
+            </Button>
+          </div>
         </div>
       </header>
 
@@ -346,7 +394,7 @@ export default function SpecialistPortalPage() {
                       onClick={() => blindFill('totp')}
                     >
                       <Smartphone className="h-3.5 w-3.5" />
-                      Inject live TOTP
+                      <span className="tabular-nums">Inject TOTP ({totpCycleRemaining}s)</span>
                     </Button>
                     <Button
                       size="sm"

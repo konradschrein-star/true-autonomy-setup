@@ -1,6 +1,19 @@
 'use client';
 
-import { BellRing, Bot, Copy, Key, Plus, Send, Trash2, Users } from 'lucide-react';
+import {
+  Activity,
+  BellRing,
+  Bot,
+  Copy,
+  Key,
+  Mail,
+  Plus,
+  Send,
+  Trash2,
+  UserCheck,
+  Users,
+  Webhook,
+} from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
 import { Badge, Button, Field, Input, Panel, Select } from '@/components/ui';
@@ -56,6 +69,19 @@ export default function SetupPage() {
   const [tgChatId, setTgChatId] = useState('');
   const [barkUrl, setBarkUrl] = useState('https://api.day.app/push');
   const [barkDeviceKey, setBarkDeviceKey] = useState('');
+  const [resendApiKey, setResendApiKey] = useState('');
+  const [resendFrom, setResendFrom] = useState('');
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookSecret, setWebhookSecret] = useState('');
+
+  // Team members (core_ops / owner)
+  const [members, setMembers] = useState<
+    { userId: string; email: string; displayName: string; role: string }[]
+  >([]);
+  const [memberEmail, setMemberEmail] = useState('');
+  const [memberName, setMemberName] = useState('');
+  const [memberPassword, setMemberPassword] = useState('');
+  const [memberRole, setMemberRole] = useState<'core_ops' | 'owner'>('core_ops');
 
   // API key state
   const [keyLabel, setKeyLabel] = useState('');
@@ -67,8 +93,14 @@ export default function SetupPage() {
 
   const load = useCallback(async () => {
     try {
-      const res = await apiRequest<SetupData>('/v1/cockpit/settings');
+      const [res, membersRes] = await Promise.all([
+        apiRequest<SetupData>('/v1/cockpit/settings'),
+        apiRequest<{
+          members: { userId: string; email: string; displayName: string; role: string }[];
+        }>('/v1/cockpit/members').catch(() => ({ members: [] })),
+      ]);
       setData(res);
+      setMembers(membersRes.members);
       if (res.hqConfig) {
         setHqAdapterKind(res.hqConfig.adapterKind);
         setHqProvider(res.hqConfig.provider);
@@ -108,6 +140,114 @@ export default function SetupPage() {
     } catch (err) {
       setMsg({
         text: err instanceof Error ? err.message : 'Failed to save HQ Supervisor',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testHq() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await apiRequest<{
+        latencyMs: number;
+        action: string;
+        directiveType: string | null;
+      }>('/v1/cockpit/hq-config/test', { method: 'POST' });
+      setMsg({
+        text: `HQ Supervisor responded in ${res.latencyMs}ms (action: ${res.action}${res.directiveType ? ` / ${res.directiveType}` : ''}).`,
+        tone: 'good',
+      });
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'HQ Supervisor test failed',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addResend(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest('/v1/cockpit/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'resend',
+          label: 'Specialist Resend Email',
+          routingRole: 'specialist_dispatch',
+          config: { apiKey: resendApiKey.trim(), fromEmail: resendFrom.trim() },
+        }),
+      });
+      setResendApiKey('');
+      setResendFrom('');
+      setMsg({ text: 'Connected Resend email channel for specialist magic links.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to save Resend channel',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addWebhookChannel(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest('/v1/cockpit/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'webhook',
+          label: 'Custom Alert Webhook',
+          routingRole: 'owner_normal',
+          config: { url: webhookUrl.trim(), secret: webhookSecret.trim() },
+        }),
+      });
+      setWebhookUrl('');
+      setWebhookSecret('');
+      setMsg({ text: 'Connected signed outbound alert webhook channel.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to save webhook channel',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addMember(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg(null);
+    try {
+      await apiRequest('/v1/cockpit/members', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: memberEmail.trim(),
+          displayName: memberName.trim(),
+          password: memberPassword,
+          role: memberRole,
+        }),
+      });
+      setMemberEmail('');
+      setMemberName('');
+      setMemberPassword('');
+      setMsg({ text: 'Added workspace operator account.', tone: 'good' });
+      await load();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : 'Failed to add member',
         tone: 'bad',
       });
     } finally {
@@ -376,9 +516,15 @@ export default function SetupPage() {
                 placeholder={data?.hqConfig?.hasCredentials ? 'Configured' : 'Optional secret'}
               />
             </Field>
-            <Button type="submit" variant="primary" size="sm" className="self-start" disabled={busy}>
-              Save HQ Supervisor
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                Save HQ Supervisor
+              </Button>
+              <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={testHq}>
+                <Activity className="h-3.5 w-3.5" />
+                Test HQ connection
+              </Button>
+            </div>
           </form>
         </Panel>
 
@@ -436,6 +582,49 @@ export default function SetupPage() {
             </Button>
             <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={testBark}>
               Send test critical ring
+            </Button>
+          </form>
+
+          <form onSubmit={addResend} className="grid grid-cols-2 gap-2 pt-3 border-t border-[var(--ln)]">
+            <Input
+              required
+              type="password"
+              placeholder="Resend API key (re_...)"
+              value={resendApiKey}
+              onChange={(e) => setResendApiKey(e.target.value)}
+            />
+            <Input
+              required
+              type="email"
+              placeholder="From email (ops@domain.com)"
+              value={resendFrom}
+              onChange={(e) => setResendFrom(e.target.value)}
+            />
+            <Button type="submit" size="sm" variant="secondary" className="col-span-2" disabled={busy}>
+              <Mail className="h-3.5 w-3.5" />
+              Save Resend email (specialist magic links)
+            </Button>
+          </form>
+
+          <form onSubmit={addWebhookChannel} className="grid grid-cols-2 gap-2 pt-3 border-t border-[var(--ln)]">
+            <Input
+              required
+              type="url"
+              placeholder="Custom webhook URL (Slack/Discord/ntfy)"
+              value={webhookUrl}
+              onChange={(e) => setWebhookUrl(e.target.value)}
+            />
+            <Input
+              required
+              type="password"
+              minLength={16}
+              placeholder="HMAC secret (min 16 chars)"
+              value={webhookSecret}
+              onChange={(e) => setWebhookSecret(e.target.value)}
+            />
+            <Button type="submit" size="sm" variant="secondary" className="col-span-2" disabled={busy}>
+              <Webhook className="h-3.5 w-3.5" />
+              Save signed alert webhook
             </Button>
           </form>
 
@@ -615,6 +804,65 @@ export default function SetupPage() {
             <pre className="rounded border border-[var(--ln)] bg-[var(--bg)] p-2.5 text-[11px] text-[var(--tx2)] overflow-x-auto">
               {mcpSnippet}
             </pre>
+          </div>
+        </Panel>
+
+        <Panel className="p-5 lg:col-span-2">
+          <h2 className="text-sm font-semibold mb-3 flex items-center gap-2">
+            <UserCheck className="h-4 w-4 text-[var(--ac)]" />
+            Cockpit operators (Owner and Core Ops RBAC)
+          </h2>
+          <form onSubmit={addMember} className="grid grid-cols-1 sm:grid-cols-5 gap-2 mb-3">
+            <Input
+              required
+              placeholder="Operator name"
+              value={memberName}
+              onChange={(e) => setMemberName(e.target.value)}
+            />
+            <Input
+              required
+              type="email"
+              placeholder="Email"
+              value={memberEmail}
+              onChange={(e) => setMemberEmail(e.target.value)}
+            />
+            <Input
+              required
+              type="password"
+              minLength={8}
+              placeholder="Initial password (8+ chars)"
+              value={memberPassword}
+              onChange={(e) => setMemberPassword(e.target.value)}
+            />
+            <Select
+              value={memberRole}
+              onChange={(e) => setMemberRole(e.target.value as 'core_ops' | 'owner')}
+            >
+              <option value="core_ops">core_ops (monitor, attach, arm stop)</option>
+              <option value="owner">owner (full policy & disarm authority)</option>
+            </Select>
+            <Button type="submit" size="sm" variant="secondary" disabled={busy}>
+              <Plus className="h-3.5 w-3.5" />
+              Add operator
+            </Button>
+          </form>
+          <div className="flex flex-wrap gap-1.5">
+            {members.map((m) => (
+              <Badge key={m.userId} tone={m.role === 'owner' ? 'accent' : 'neutral'}>
+                {m.displayName} ({m.email}) [{m.role}]
+                <button
+                  type="button"
+                  aria-label={`Remove ${m.email}`}
+                  disabled={busy}
+                  onClick={() =>
+                    void deleteItem(`/v1/cockpit/members/${m.userId}`, `Removed ${m.email}.`)
+                  }
+                  className="ml-1 text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </Badge>
+            ))}
           </div>
         </Panel>
       </div>

@@ -27,6 +27,13 @@ interface TenantHeaderInfo {
   killSwitchReason: string | null;
 }
 
+interface HeaderStats {
+  openEscalations: number;
+  awaitingOwner: number;
+  activeRemoteSessions: number;
+  offHoursActive: boolean;
+}
+
 const NAV_ITEMS = [
   { href: '/inbox', label: 'Inbox', icon: Inbox },
   { href: '/policies', label: 'Policies and vault', icon: Shield },
@@ -46,6 +53,7 @@ export function CockpitShell({
   const pathname = usePathname();
   const router = useRouter();
   const [tenant, setTenant] = useState<TenantHeaderInfo | null>(null);
+  const [stats, setStats] = useState<HeaderStats | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [killError, setKillError] = useState<string | null>(null);
   const [confirmArmKill, setConfirmArmKill] = useState(false);
@@ -68,8 +76,9 @@ export function CockpitShell({
       return;
     }
     try {
-      const data = await apiRequest<{ tenant: TenantHeaderInfo }>('/v1/auth/me');
+      const data = await apiRequest<{ tenant: TenantHeaderInfo; stats?: HeaderStats }>('/v1/auth/me');
       setTenant(data.tenant);
+      setStats(data.stats ?? null);
       setAuthError(null);
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -83,6 +92,8 @@ export function CockpitShell({
 
   useEffect(() => {
     void loadMe();
+    const timer = setInterval(() => void loadMe(), 15000);
+    return () => clearInterval(timer);
   }, [pathname]);
 
   function toggleTheme() {
@@ -193,6 +204,18 @@ export function CockpitShell({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {stats ? (
+              <div className="hidden md:flex items-center gap-1.5 text-[11px] tabular-nums">
+                <Badge tone={stats.awaitingOwner > 0 ? 'warn' : 'neutral'}>
+                  Open: {stats.openEscalations}
+                </Badge>
+                <Badge tone={stats.activeRemoteSessions > 0 ? 'accent' : 'neutral'}>
+                  Sessions: {stats.activeRemoteSessions}
+                </Badge>
+                {stats.offHoursActive ? <Badge tone="neutral">Off-hours</Badge> : null}
+              </div>
+            ) : null}
+
             {tenant ? (
               <Badge tone="accent" className="hidden sm:inline-flex">
                 Facade: {tenant.ownerDisplayName}

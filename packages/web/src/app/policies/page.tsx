@@ -51,6 +51,7 @@ interface SettingsPayload {
     vaDailySpendCapCents: number;
     allowUnmanagedLinksForVa: boolean;
     defaultTtlSeconds: number;
+    allowedRfbHosts?: string[];
     rules: PolicyRuleItem[];
   };
   vaultConfig: {
@@ -108,6 +109,7 @@ export default function PoliciesPage() {
   const [vaSingleCap, setVaSingleCap] = useState('5000');
   const [vaDailyCap, setVaDailyCap] = useState('20000');
   const [allowUnmanagedVa, setAllowUnmanagedVa] = useState(false);
+  const [allowedRfbHosts, setAllowedRfbHosts] = useState('');
   const [offHoursEnabled, setOffHoursEnabled] = useState(false);
   const [offHoursTz, setOffHoursTz] = useState('Europe/Berlin');
   const [offHoursDays, setOffHoursDays] = useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
@@ -162,6 +164,7 @@ export default function PoliciesPage() {
       setVaSingleCap(String(res.policy.vaSingleSpendCapCents));
       setVaDailyCap(String(res.policy.vaDailySpendCapCents));
       setAllowUnmanagedVa(res.policy.allowUnmanagedLinksForVa);
+      setAllowedRfbHosts((res.policy.allowedRfbHosts ?? []).join(', '));
 
       const oh = res.tenant.offHoursConfig;
       setOffHoursEnabled(Boolean(oh.enabled));
@@ -222,6 +225,7 @@ export default function PoliciesPage() {
           vaSingleSpendCapCents: Math.max(0, Number(vaSingleCap) || 0),
           vaDailySpendCapCents: Math.max(0, Number(vaDailyCap) || 0),
           allowUnmanagedLinksForVa: allowUnmanagedVa,
+          allowedRfbHosts: splitCsv(allowedRfbHosts),
           offHoursConfig: {
             enabled: offHoursEnabled,
             timezone: offHoursTz,
@@ -273,6 +277,32 @@ export default function PoliciesPage() {
     } catch (err) {
       setStatusMsg({
         text: err instanceof Error ? err.message : 'Failed to save vault config',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testVaultConnection() {
+    setBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await apiRequest<{
+        adapterKind: string;
+        latencyMs: number;
+        totalItems: number;
+        blockedCards: number;
+        permittedForOwner: number;
+        permittedForHq: number;
+      }>('/v1/cockpit/vault-config/test', { method: 'POST' });
+      setStatusMsg({
+        text: `Vault ok (${res.adapterKind}, ${res.latencyMs}ms): ${res.totalItems} items, ${res.blockedCards} cards blocked, ${res.permittedForHq} HQ-ready.`,
+        tone: 'good',
+      });
+    } catch (err) {
+      setStatusMsg({
+        text: err instanceof Error ? err.message : 'Vault connection test failed',
         tone: 'bad',
       });
     } finally {
@@ -525,6 +555,18 @@ export default function PoliciesPage() {
               </label>
             </div>
 
+            <Field
+              label="Allowed noVNC RFB hosts or CIDRs (comma separated)"
+              hint="SSRF allowlist for managed noVNC proxy targets (e.g. 127.0.0.1, ::1, 100.64.0.0/10)."
+            >
+              <Input
+                value={allowedRfbHosts}
+                onChange={(e) => setAllowedRfbHosts(e.target.value)}
+                placeholder="127.0.0.1, ::1, 100.64.0.0/10"
+                className="font-mono text-xs"
+              />
+            </Field>
+
             <div className="pt-3 border-t border-[var(--ln)] flex flex-col gap-2.5">
               <div className="text-xs font-medium flex items-center gap-1.5">
                 <Moon className="h-3.5 w-3.5 text-[var(--ac)]" />
@@ -693,9 +735,20 @@ export default function PoliciesPage() {
                 </Field>
               </div>
 
-              <Button type="submit" variant="primary" size="sm" className="self-start" disabled={busy}>
-                Save vault config
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                  Save vault config
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void testVaultConnection()}
+                >
+                  Test vault connection
+                </Button>
+              </div>
             </form>
           </div>
 

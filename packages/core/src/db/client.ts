@@ -279,6 +279,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS audit_log_tenant_seq_idx ON audit_log (tenant_id, seq);
+
+CREATE TABLE IF NOT EXISTS telegram_message_links (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  escalation_id UUID NOT NULL REFERENCES escalations(id) ON DELETE CASCADE,
+  chat_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, chat_id, message_id)
+);
 `;
 
 export const RLS_SQL = `
@@ -290,7 +300,7 @@ BEGIN
     'agent_api_keys', 'tenant_policy_settings', 'policy_rules', 'standing_sops',
     'hq_agent_configs', 'specialists', 'channel_configs', 'vault_configs',
     'built_in_vault_items', 'verification_inboxes', 'verification_otps', 'escalations',
-    'spend_ledger_entries', 'remote_sessions', 'audit_log'
+    'spend_ledger_entries', 'remote_sessions', 'audit_log', 'telegram_message_links'
   ]
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);

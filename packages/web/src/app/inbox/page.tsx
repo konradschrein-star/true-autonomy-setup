@@ -11,6 +11,7 @@ import {
   Monitor,
   RefreshCw,
   ShieldAlert,
+  UserPlus,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -76,9 +77,21 @@ function statusTone(s: string): 'neutral' | 'accent' | 'good' | 'warn' | 'bad' {
   return 'neutral';
 }
 
+function formatCountdown(iso: string, nowMs: number): string {
+  const diffSec = Math.floor((new Date(iso).getTime() - nowMs) / 1000);
+  if (diffSec <= 0) return 'expired';
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m`;
+  }
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
 export default function InboxPage() {
   const [items, setItems] = useState<EscalationItem[]>([]);
-  const [filter, setFilter] = useState<'active' | 'refusals' | 'all'>('active');
+  const [filter, setFilter] = useState<'active' | 'owner' | 'specialist' | 'refusals' | 'all'>('active');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const [chosenOption, setChosenOption] = useState<string>('');
@@ -91,6 +104,11 @@ export default function InboxPage() {
   const [portalLink, setPortalLink] = useState<string | null>(null);
   const [vaultItems, setVaultItems] = useState<{ id: string; label: string; domain: string }[]>([]);
   const [selectedVaultId, setSelectedVaultId] = useState('');
+  const [specialists, setSpecialists] = useState<
+    { id: string; displayName: string; trustTier: string }[]
+  >([]);
+  const [selectedSpecialistId, setSelectedSpecialistId] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; tone: 'good' | 'bad' } | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
@@ -110,6 +128,7 @@ export default function InboxPage() {
         apiRequest<{
           vaultItems?: { id: string; label: string; domain: string }[];
           builtInVaultItems?: { id: string; label: string; domain: string }[];
+          specialists?: { id: string; displayName: string; trustTier: string }[];
         }>('/v1/cockpit/settings'),
       ]);
       setItems(escData.escalations);
@@ -134,6 +153,11 @@ export default function InboxPage() {
       const vItems = settingsData.vaultItems ?? settingsData.builtInVaultItems ?? [];
       setVaultItems(vItems);
       setSelectedVaultId((prev) => (prev && vItems.some((v) => v.id === prev) ? prev : vItems[0]?.id || ''));
+      const specList = settingsData.specialists ?? [];
+      setSpecialists(specList);
+      setSelectedSpecialistId((prev) =>
+        prev && specList.some((s) => s.id === prev) ? prev : specList[0]?.id || '',
+      );
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return;
       setPollError(err instanceof Error ? err.message : 'Unable to refresh inbox');
@@ -142,12 +166,18 @@ export default function InboxPage() {
 
   useEffect(() => {
     void loadEscalations();
-    const timer = setInterval(() => void loadEscalations(), 5000);
-    return () => clearInterval(timer);
+    const pollTimer = setInterval(() => void loadEscalations(), 5000);
+    const tickTimer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      clearInterval(pollTimer);
+      clearInterval(tickTimer);
+    };
   }, [loadEscalations]);
 
   const filtered = items.filter((item) => {
     if (filter === 'active') return ACTIVE_STATUSES.has(item.status);
+    if (filter === 'owner') return item.status === 'awaiting_owner';
+    if (filter === 'specialist') return item.status === 'awaiting_specialist';
     if (filter === 'refusals') return item.kind === 'refusal';
     return true;
   });
@@ -273,6 +303,34 @@ export default function InboxPage() {
     }
   }
 
+  async function assignToSpecialist() {
+    if (!selected || !selectedSpecialistId) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{
+        specialist: { displayName: string };
+        portalUrl: string | null;
+      }>(`/v1/cockpit/escalations/${selected.id}/assign`, {
+        method: 'POST',
+        body: JSON.stringify({ specialistId: selectedSpecialistId }),
+      });
+      if (res.portalUrl) setPortalLink(res.portalUrl);
+      setFeedback({
+        text: `Dispatched to ${res.specialist.displayName}.`,
+        tone: 'good',
+      });
+      await loadEscalations();
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : 'Unable to assign specialist',
+        tone: 'bad',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function simulateEscalation() {
     setBusy(true);
     setFeedback(null);
@@ -313,11 +371,13 @@ export default function InboxPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="inline-flex rounded-md border border-[var(--ln)] bg-[var(--s1)] p-0.5">
+          <div className="inline-flex rounded-md border border-[var(--ln)] bg-[var(--s1)] p-0.5 flex-wrap">
             {(
               [
                 ['active', 'Needs action'],
-                ['refusals', 'Agent refusals'],
+                ['owner', 'Needs owner'],
+                ['specialist', 'With VA'],
+                ['refusals', 'Refusals'],
                 ['all', 'All'],
               ] as const
             ).map(([key, label]) => (
@@ -420,7 +480,9 @@ export default function InboxPage() {
                   <div>Spend estimate: {formatCents(selected.requestedSpendCents)}</div>
                   <div className="text-[11px] text-[var(--tx3)] flex items-center justify-end gap-1 mt-0.5">
                     <Clock className="h-3 w-3" />
-                    Expires {new Date(selected.expiresAt).toLocaleTimeString()}
+                    {ACTIVE_STATUSES.has(selected.status)
+                      ? `TTL ${formatCountdown(selected.expiresAt, nowMs)}`
+                      : `Expired ${new Date(selected.expiresAt).toLocaleTimeString()}`}
                   </div>
                 </div>
               </div>
@@ -589,6 +651,36 @@ export default function InboxPage() {
                   )}
                 </ul>
               </div>
+
+              {ACTIVE_STATUSES.has(selected.status) && specialists.length > 0 ? (
+                <div className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-1.5 font-medium text-[var(--tx2)]">
+                    <UserPlus className="h-3.5 w-3.5 text-[var(--ac)]" />
+                    Delegate to specialist
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Select
+                      value={selectedSpecialistId}
+                      onChange={(e) => setSelectedSpecialistId(e.target.value)}
+                      className="h-8 w-52 text-xs"
+                    >
+                      {specialists.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.displayName} ({s.trustTier})
+                        </option>
+                      ))}
+                    </Select>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy || !selectedSpecialistId}
+                      onClick={() => void assignToSpecialist()}
+                    >
+                      Dispatch
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
 
               {ACTIVE_STATUSES.has(selected.status) ? (
                 <div className="flex flex-col gap-3 pt-2 border-t border-[var(--ln)]">

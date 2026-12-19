@@ -362,3 +362,22 @@ export const auditLog = pgTable(
   },
   (t) => [index('audit_log_tenant_seq_idx').on(t.tenantId, t.seq)],
 );
+
+export const telegramMessageLinks = pgTable(
+  'telegram_message_links',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    escalationId: uuid('escalation_id')
+      .notNull()
+      .references(() => escalations.id, { onDelete: 'cascade' }),
+    chatId: text('chat_id').notNull(),
+    messageId: text('message_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('telegram_message_links_tenant_chat_msg_uq').on(t.tenantId, t.chatId, t.messageId),
+  ],
+);

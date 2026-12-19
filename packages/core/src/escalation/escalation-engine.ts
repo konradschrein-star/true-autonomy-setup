@@ -1179,6 +1179,69 @@ export class EscalationEngine {
     return { escalation: held ?? (await this.requireEscalation(tenantId, escalationId)), revokedSessionIds };
   }
 
+  /**
+   * Explicit specialist/portal escalation straight to the Owner when the human helper
+   * hits an unexpected wall, ambiguity, or policy restriction.
+   */
+  async escalatePortalToOwner(
+    tenantId: string,
+    escalationId: string,
+    actorId: string,
+    reason: string,
+  ): Promise<{ escalation: EscalationRow; revokedSessionIds: string[] }> {
+    const tenant = await this.requireTenant(tenantId);
+    if (tenant.killSwitchActive) {
+      throw new Error('Kill Switch is active; portal escalation rejected.');
+    }
+
+    const existing = await this.requireEscalation(tenantId, escalationId);
+    if (!NON_TERMINAL_STATUSES.includes(existing.status as EscalationStatus)) {
+      throw new Error(`Escalation is already terminal (${existing.status}).`);
+    }
+
+    const now = this.now();
+    const revokedSessionIds = await this.revokeRemoteSessions(
+      tenantId,
+      [escalationId],
+      'escalated_to_owner_by_specialist',
+      'handed_back',
+    );
+
+    const [updated] = await this.db
+      .update(escalations)
+      .set({
+        status: 'awaiting_owner',
+        assignedTier: 'owner',
+        assignedSpecialistId: null,
+        directiveMessage: reason.trim() || 'Escalated to Owner from portal.',
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(escalations.tenantId, tenantId),
+          eq(escalations.id, escalationId),
+          inArray(escalations.status, NON_TERMINAL_STATUSES),
+        ),
+      )
+      .returning();
+
+    await this.releaseSpendReservations(tenantId, [escalationId]);
+
+    await appendAuditEntry(this.db, {
+      tenantId,
+      escalationId,
+      eventType: 'specialist.escalated_to_owner',
+      actorKind: 'specialist',
+      actorId,
+      payload: { reason, revokedSessionIds },
+    });
+
+    return {
+      escalation: updated ?? (await this.requireEscalation(tenantId, escalationId)),
+      revokedSessionIds,
+    };
+  }
+
   async resolveByOwner(
     tenantId: string,
     escalationId: string,

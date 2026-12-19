@@ -10,12 +10,14 @@ import {
   remoteSessions,
   specialists,
   standingSops,
+  telegramMessageLinks,
   tenants,
   type EscalationEngine,
   type EscalationRow,
   type OwnerReplyOutput,
   type PolicyEnvelope,
   type RemoteSessionRow,
+  type SpecialistRow,
   type TrueAutonomyDb,
 } from '@true-autonomy/core';
 import { and, eq } from 'drizzle-orm';
@@ -51,6 +53,59 @@ export interface TriageCoordinatorDeps {
   publicApiUrl: string;
   allowPrivateOutboundUrls?: boolean;
   now?: () => Date;
+}
+
+export function scoreSpecialistMatch(
+  spec: Pick<SpecialistRow, 'skills' | 'trustTier' | 'slaMinutes'>,
+  escalation: Pick<EscalationRow, 'kind' | 'loginProvider' | 'targetDomain' | 'summary'>,
+): number {
+  const cues = new Set<string>();
+  cues.add(escalation.kind.toLowerCase());
+  if (escalation.kind === 'human_task') cues.add('captcha');
+  if (escalation.loginProvider) {
+    const prov = escalation.loginProvider.toLowerCase();
+    cues.add(prov);
+    if (prov === 'google') {
+      cues.add('google_signin');
+      cues.add('google-signin');
+    } else if (prov === 'password_totp' || prov === 'email_otp') {
+      cues.add('login');
+      cues.add('2fa');
+    }
+  }
+  if (escalation.targetDomain) {
+    const dom = escalation.targetDomain.toLowerCase();
+    cues.add(dom);
+    for (const part of dom.split('.')) {
+      if (part.length >= 3 && part !== 'com' && part !== 'org' && part !== 'net') {
+        cues.add(part);
+      }
+    }
+  }
+
+  const summaryLower = escalation.summary.toLowerCase();
+  const domainLower = (escalation.targetDomain ?? '').toLowerCase();
+  let score = 0;
+
+  for (const rawSkill of spec.skills ?? []) {
+    const skill = rawSkill.trim().toLowerCase();
+    if (!skill) continue;
+    if (cues.has(skill)) {
+      score += 10;
+    } else if (
+      skill.length >= 3 &&
+      (summaryLower.includes(skill) || domainLower.includes(skill))
+    ) {
+      score += 5;
+    }
+  }
+
+  if (score > 0) {
+    if (spec.trustTier === 'core_ops') score += 2;
+    else if (spec.trustTier === 'vetted_contractor') score += 1;
+  }
+
+  return score;
 }
 
 /**
@@ -340,7 +395,14 @@ export class TriageCoordinator {
       return true;
     });
 
-    const chosen = eligible[0];
+    // Rank eligible specialists deterministically by skill match, then shorter SLA
+    const ranked = [...eligible].sort((a, b) => {
+      const scoreDiff = scoreSpecialistMatch(b, escalation) - scoreSpecialistMatch(a, escalation);
+      if (scoreDiff !== 0) return scoreDiff;
+      return a.slaMinutes - b.slaMinutes;
+    });
+
+    const chosen = ranked[0];
     if (!chosen) {
       const ownerEscalation = await this.deps.engine.escalateToOwnerFallback(
         escalation.tenantId,
@@ -351,7 +413,32 @@ export class TriageCoordinator {
       return;
     }
 
-    await this.deps.engine.assignSpecialist(escalation.tenantId, escalation.id, chosen.id);
+    await this.assignAndNotifySpecialist(
+      escalation,
+      chosen,
+      remoteSession,
+      portalToken,
+      ownerDisplayName,
+    );
+  }
+
+  /**
+   * Assigns an escalation to a specific active specialist, schedules the SLA watchdog,
+   * and notifies them via Telegram / Resend email.
+   */
+  async assignAndNotifySpecialist(
+    escalation: EscalationRow,
+    chosen: SpecialistRow,
+    remoteSession: RemoteSessionRow | null,
+    portalToken: string | null,
+    ownerDisplayName: string,
+  ): Promise<EscalationRow> {
+    const envelope = escalation.policyEnvelopeJson as PolicyEnvelope;
+    const assigned = await this.deps.engine.assignSpecialist(
+      escalation.tenantId,
+      escalation.id,
+      chosen.id,
+    );
 
     // Schedule deterministic SLA escalation timer so specialist no-show never deadlocks!
     const slaDeadline = new Date(this.now().getTime() + Math.max(1, chosen.slaMinutes) * 60 * 1000);
@@ -365,7 +452,7 @@ export class TriageCoordinator {
     );
 
     const notif = await this.buildNotificationPayload(
-      escalation,
+      assigned,
       remoteSession,
       portalToken,
       ownerDisplayName,
@@ -396,6 +483,8 @@ export class TriageCoordinator {
         notif,
       );
     }
+
+    return assigned;
   }
 
   async handleSpecialistSlaBreach(tenantId: string, escalationId: string): Promise<void> {
@@ -446,7 +535,19 @@ export class TriageCoordinator {
       if (!ch.enabled || ch.routingRole === 'specialist_dispatch') continue;
       if (ch.kind === 'telegram') {
         if (ch.routingRole === 'owner_critical' && escalation.urgency !== 'critical') continue;
-        await this.deps.channels.sendTelegram(ch.config as TelegramConfig, notif);
+        const tgCfg = ch.config as TelegramConfig;
+        const sent = await this.deps.channels.sendTelegram(tgCfg, notif);
+        if (sent.ok && sent.messageId) {
+          await this.deps.db
+            .insert(telegramMessageLinks)
+            .values({
+              tenantId: escalation.tenantId,
+              escalationId: escalation.id,
+              chatId: String(tgCfg.chatId),
+              messageId: String(sent.messageId),
+            })
+            .onConflictDoNothing();
+        }
       } else if (ch.kind === 'bark') {
         const shouldRing =
           ch.routingRole === 'owner_critical'
