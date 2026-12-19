@@ -126,8 +126,8 @@ export default function AuthPage() {
       </header>
 
       {/* Split Commercial Auth & Value Column */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 max-w-6xl w-full mx-auto items-center gap-8 px-4 sm:px-8 py-10">
-        <div className="lg:col-span-6 flex flex-col gap-6">
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 max-w-6xl w-full mx-auto items-center gap-8 px-4 sm:px-8 py-8 sm:py-10">
+        <div className="lg:col-span-6 order-2 lg:order-1 flex flex-col gap-6">
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
               <Badge tone="accent">Control plane</Badge>
@@ -184,7 +184,7 @@ export default function AuthPage() {
           </div>
         </div>
 
-        <div className="lg:col-span-6 flex justify-center lg:justify-end">
+        <div className="lg:col-span-6 order-1 lg:order-2 flex justify-center lg:justify-end">
           <Panel className="w-full max-w-md p-6">
             <div className="mb-5">
               <h2 className="text-base font-semibold tracking-[-0.02em]">
