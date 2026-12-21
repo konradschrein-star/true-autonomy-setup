@@ -9,6 +9,8 @@ import {
   KeyRound,
   Mail,
   Moon,
+  Pencil,
+  Play,
   Plus,
   Scale,
   ShieldCheck,
@@ -26,6 +28,7 @@ import {
   ConfirmDialog,
   Field,
   Input,
+  Modal,
   Panel,
   Select,
   Skeleton,
@@ -107,10 +110,26 @@ interface SettingsPayload {
     label: string;
     domain: string;
     folder: string;
+    allowHqAutologin?: boolean;
     humanOnly: boolean;
   }[];
   verificationInboxes: { id: string; inboxAddress: string }[];
   standingSops: { id: string; slug: string; title: string; bodyMarkdown: string }[];
+}
+
+interface PolicySimulationResult {
+  envelope: {
+    killSwitchHalted: boolean;
+    hardDenied: boolean;
+    startingTier: string;
+    allowedTiers: string[];
+    allowHqScreenAction: boolean;
+    allowHqBlindFill: boolean;
+    offHoursActive: boolean;
+    reasons: string[];
+  };
+  autonomyPreset: string;
+  teamProfile: string;
 }
 
 type PolicyTab = 'guardrails' | 'offhours' | 'vault' | 'rules';
@@ -216,6 +235,48 @@ export default function PoliciesPage() {
   const [ruleKind, setRuleKind] = useState('');
   const [ruleDomain, setRuleDomain] = useState('');
   const [ruleEffect, setRuleEffect] = useState<'force_owner' | 'force_specialist' | 'deny'>('force_owner');
+
+  // Inline Edit Modals (Vault item, Custom rule, Standing SOP)
+  const [editVaultItem, setEditVaultItem] = useState<{
+    id: string;
+    label: string;
+    domain: string;
+    folder: string;
+    username: string;
+    password: string;
+    totpSeed: string;
+    allowHqAutologin: boolean;
+    humanOnly: boolean;
+  } | null>(null);
+
+  const [editRule, setEditRule] = useState<{
+    id: string;
+    name: string;
+    kind: string;
+    domains: string;
+    effect: 'force_owner' | 'force_specialist' | 'deny';
+    enabled: boolean;
+  } | null>(null);
+
+  const [editSop, setEditSop] = useState<{
+    id: string;
+    title: string;
+    bodyMarkdown: string;
+  } | null>(null);
+
+  // Policy Gate Dry-Run Sandbox state
+  const [simKind, setSimKind] = useState<
+    'approval' | 'blocker' | 'human_task' | 'login_required' | 'refusal' | 'clarification'
+  >('approval');
+  const [simUrgency, setSimUrgency] = useState<'normal' | 'high' | 'critical'>('normal');
+  const [simSpendDollars, setSimSpendDollars] = useState('25.00');
+  const [simIrreversible, setSimIrreversible] = useState(false);
+  const [simDomain, setSimDomain] = useState('');
+  const [simLoginProvider, setSimLoginProvider] = useState<
+    'generic' | 'google' | 'password_totp' | 'email_otp' | 'passkey'
+  >('generic');
+  const [simRemoteMode, setSimRemoteMode] = useState<'none' | 'novnc' | 'external_link'>('none');
+  const [simResult, setSimResult] = useState<PolicySimulationResult | null>(null);
 
   useEffect(() => {
     const qTab = new URLSearchParams(window.location.search).get('tab');
@@ -536,6 +597,129 @@ export default function PoliciesPage() {
       await load();
     } catch (err) {
       toast.error('Failed to add policy rule', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveEditVaultItem(e: FormEvent) {
+    e.preventDefault();
+    if (!editVaultItem) return;
+    setBusy(true);
+    try {
+      await apiRequest(`/v1/cockpit/vault-items/${editVaultItem.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          label: editVaultItem.label.trim(),
+          domain: editVaultItem.domain.trim(),
+          folder: editVaultItem.folder.trim() || 'default',
+          allowHqAutologin: editVaultItem.allowHqAutologin,
+          humanOnly: editVaultItem.humanOnly,
+          ...(editVaultItem.username.trim() ? { username: editVaultItem.username.trim() } : {}),
+          ...(editVaultItem.password.trim() ? { password: editVaultItem.password } : {}),
+          ...(editVaultItem.totpSeed.trim() ? { totpSeed: editVaultItem.totpSeed.trim() } : {}),
+        }),
+      });
+      setEditVaultItem(null);
+      toast.success('Vault login updated');
+      await load();
+    } catch (err) {
+      toast.error('Failed to update vault item', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveEditRule(e: FormEvent) {
+    e.preventDefault();
+    if (!editRule) return;
+    setBusy(true);
+    try {
+      const action =
+        editRule.effect === 'deny'
+          ? { hardDeny: true }
+          : editRule.effect === 'force_specialist'
+            ? { forceMinTier: 'specialist' as const }
+            : { forceMinTier: 'owner' as const };
+      await apiRequest(`/v1/cockpit/rules/${editRule.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editRule.name.trim(),
+          enabled: editRule.enabled,
+          match: {
+            ...(editRule.kind ? { kinds: [editRule.kind] } : {}),
+            ...(editRule.domains.trim() ? { domains: splitCsv(editRule.domains) } : {}),
+          },
+          action,
+        }),
+      });
+      setEditRule(null);
+      toast.success('Policy rule updated');
+      await load();
+    } catch (err) {
+      toast.error('Failed to update rule', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleRuleEnabled(rule: PolicyRuleItem) {
+    setBusy(true);
+    try {
+      await apiRequest(`/v1/cockpit/rules/${rule.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: !rule.enabled }),
+      });
+      toast.success(rule.enabled ? `Paused rule "${rule.name}"` : `Enabled rule "${rule.name}"`);
+      await load();
+    } catch (err) {
+      toast.error('Failed to toggle rule', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveEditSop(e: FormEvent) {
+    e.preventDefault();
+    if (!editSop) return;
+    setBusy(true);
+    try {
+      await apiRequest(`/v1/cockpit/sops/${editSop.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: editSop.title.trim(),
+          bodyMarkdown: editSop.bodyMarkdown,
+        }),
+      });
+      setEditSop(null);
+      toast.success('Standing SOP updated');
+      await load();
+    } catch (err) {
+      toast.error('Failed to update SOP', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runPolicySandbox(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await apiRequest<PolicySimulationResult>('/v1/cockpit/policy/simulate', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: simKind,
+          urgency: simUrgency,
+          spendEstimateCents: dollarsInputToCents(simSpendDollars),
+          irreversible: simIrreversible,
+          targetDomain: simDomain.trim() || undefined,
+          loginProvider: simKind === 'login_required' ? simLoginProvider : undefined,
+          remoteSessionMode: simRemoteMode,
+        }),
+      });
+      setSimResult(res);
+    } catch (err) {
+      toast.error('Simulation failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -1108,29 +1292,66 @@ export default function PoliciesPage() {
                 </Button>
               </form>
 
-              <div className="flex flex-wrap gap-1.5 pt-1">
+              <div className="space-y-2 pt-1">
                 {(data?.builtInVaultItems.length ?? 0) === 0 ? (
                   <span className="text-xs text-[var(--tx3)]">No built-in login items yet.</span>
                 ) : (
                   data?.builtInVaultItems.map((it) => (
-                    <Badge key={it.id} tone="neutral">
-                      {it.label} ({it.domain})
-                      <button
-                        type="button"
-                        aria-label={`Delete ${it.label}`}
-                        disabled={busy}
-                        onClick={() =>
-                          setPendingDelete({
-                            path: `/v1/cockpit/vault-items/${it.id}`,
-                            title: `Delete login "${it.label}"?`,
-                            successText: `Deleted vault item ${it.label}.`,
-                          })
-                        }
-                        className="ml-1 text-[var(--tx3)] hover:text-[var(--bad)] cursor-pointer"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </Badge>
+                    <div
+                      key={it.id}
+                      className="rounded-md border border-[var(--ln)] bg-[var(--bg)] px-3 py-2 text-xs flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-[var(--tx)] truncate">
+                          {it.label}{' '}
+                          <span className="font-mono text-[11px] font-normal text-[var(--tx3)]">
+                            ({it.domain})
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {it.humanOnly ? <Badge tone="warn">Human only</Badge> : null}
+                          {it.allowHqAutologin ? <Badge tone="good">HQ auto-login</Badge> : null}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Edit ${it.label}`}
+                          disabled={busy}
+                          onClick={() =>
+                            setEditVaultItem({
+                              id: it.id,
+                              label: it.label,
+                              domain: it.domain,
+                              folder: it.folder || 'default',
+                              username: '',
+                              password: '',
+                              totpSeed: '',
+                              allowHqAutologin: Boolean(it.allowHqAutologin),
+                              humanOnly: Boolean(it.humanOnly),
+                            })
+                          }
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Delete ${it.label}`}
+                          disabled={busy}
+                          onClick={() =>
+                            setPendingDelete({
+                              path: `/v1/cockpit/vault-items/${it.id}`,
+                              title: `Delete login "${it.label}"?`,
+                              successText: `Deleted vault item ${it.label}.`,
+                            })
+                          }
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
                   ))
                 )}
               </div>
@@ -1194,7 +1415,152 @@ export default function PoliciesPage() {
 
       {/* TAB 4: RULES & SOPS */}
       {!loading && tab === 'rules' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <div className="flex flex-col gap-5">
+          {/* Interactive Policy Gate Dry-Run Sandbox */}
+          <Panel className="p-5 flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold flex items-center gap-2">
+                  <Play className="h-4 w-4 text-[var(--ac)]" />
+                  Policy Gate dry-run sandbox
+                </h2>
+                <p className="text-xs text-[var(--tx2)] mt-0.5">
+                  Test any hypothetical agent escalation against your live rules, spend caps, and
+                  off-hours window without creating a ticket.
+                </p>
+              </div>
+              <Badge tone="neutral">Zero DB writes</Badge>
+            </div>
+
+            <form onSubmit={runPolicySandbox} className="grid grid-cols-2 md:grid-cols-6 gap-2.5 items-end">
+              <Field label="Request kind">
+                <Select
+                  value={simKind}
+                  onChange={(e) => setSimKind(e.target.value as typeof simKind)}
+                >
+                  <option value="approval">Approval</option>
+                  <option value="login_required">Login / 2FA</option>
+                  <option value="human_task">Human task</option>
+                  <option value="blocker">Blocker</option>
+                  <option value="clarification">Clarification</option>
+                  <option value="refusal">Agent refusal</option>
+                </Select>
+              </Field>
+              <Field label="Urgency">
+                <Select
+                  value={simUrgency}
+                  onChange={(e) => setSimUrgency(e.target.value as typeof simUrgency)}
+                >
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                  <option value="critical">Critical</option>
+                </Select>
+              </Field>
+              <Field label="Spend (USD)">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="tabular-nums"
+                  value={simSpendDollars}
+                  onChange={(e) => setSimSpendDollars(e.target.value)}
+                />
+              </Field>
+              <Field label="Target domain">
+                <Input
+                  placeholder="stripe.com"
+                  value={simDomain}
+                  onChange={(e) => setSimDomain(e.target.value)}
+                />
+              </Field>
+              <Field label="Remote screen">
+                <Select
+                  value={simRemoteMode}
+                  onChange={(e) => setSimRemoteMode(e.target.value as typeof simRemoteMode)}
+                >
+                  <option value="none">None</option>
+                  <option value="novnc">Managed noVNC</option>
+                  <option value="external_link">External link</option>
+                </Select>
+              </Field>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                <Play className="h-3.5 w-3.5" />
+                Evaluate
+              </Button>
+            </form>
+
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--tx2)]">
+                <input
+                  type="checkbox"
+                  checked={simIrreversible}
+                  onChange={(e) => setSimIrreversible(e.target.checked)}
+                />
+                Irreversible action
+              </label>
+              {simKind === 'login_required' ? (
+                <div className="flex items-center gap-2">
+                  <span className="text-[var(--tx3)]">Login provider:</span>
+                  <Select
+                    value={simLoginProvider}
+                    onChange={(e) =>
+                      setSimLoginProvider(e.target.value as typeof simLoginProvider)
+                    }
+                    className="h-7 text-xs w-auto"
+                  >
+                    <option value="generic">Password / Generic</option>
+                    <option value="google">Google Sign-In</option>
+                    <option value="password_totp">Password + TOTP</option>
+                    <option value="email_otp">Email OTP</option>
+                    <option value="passkey">Passkey</option>
+                  </Select>
+                </div>
+              ) : null}
+            </div>
+
+            {simResult ? (
+              <div className="rounded-md border border-[var(--ln2)] bg-[var(--bg)] p-3.5 text-xs flex flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[var(--tx3)]">Starting tier:</span>
+                  <Badge
+                    tone={
+                      simResult.envelope.hardDenied || simResult.envelope.killSwitchHalted
+                        ? 'bad'
+                        : simResult.envelope.startingTier === 'hq_agent'
+                          ? 'good'
+                          : 'accent'
+                    }
+                  >
+                    {simResult.envelope.hardDenied
+                      ? 'Hard denied'
+                      : formatTierLabel(simResult.envelope.startingTier)}
+                  </Badge>
+                  <Badge tone="neutral">
+                    HQ Blind-Fill: {simResult.envelope.allowHqBlindFill ? 'Allowed' : 'Blocked'}
+                  </Badge>
+                  <Badge tone="neutral">
+                    HQ Screen Act: {simResult.envelope.allowHqScreenAction ? 'Allowed' : 'Blocked'}
+                  </Badge>
+                  {simResult.envelope.offHoursActive ? (
+                    <Badge tone="warn">Off-hours active</Badge>
+                  ) : null}
+                </div>
+                {simResult.envelope.reasons.length > 0 ? (
+                  <ul className="list-disc pl-4 text-[11px] text-[var(--tx2)] space-y-0.5">
+                    {simResult.envelope.reasons.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="text-[11px] text-[var(--tx3)]">
+                    Passed all deterministic checks with default tier routing.
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </Panel>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <Panel className="p-5 flex flex-col gap-4 self-start">
             <div>
               <h2 className="text-sm font-semibold flex items-center gap-2">
@@ -1255,7 +1621,12 @@ export default function PoliciesPage() {
                     className="rounded-md border border-[var(--ln)] bg-[var(--bg)] px-3 py-2.5 text-xs flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0">
-                      <div className="font-medium text-[var(--tx)]">{r.name}</div>
+                      <div className="font-medium text-[var(--tx)] flex items-center gap-1.5">
+                        <span className={!r.enabled ? 'line-through text-[var(--tx3)]' : undefined}>
+                          {r.name}
+                        </span>
+                        {!r.enabled ? <Badge tone="neutral">Paused</Badge> : null}
+                      </div>
                       <div className="flex flex-wrap items-center gap-1.5 mt-1">
                         <Badge tone={r.action.hardDeny ? 'bad' : 'accent'}>
                           {r.action.hardDeny
@@ -1276,21 +1647,53 @@ export default function PoliciesPage() {
                         ))}
                       </div>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`Delete ${r.name}`}
-                      disabled={busy}
-                      onClick={() =>
-                        setPendingDelete({
-                          path: `/v1/cockpit/rules/${r.id}`,
-                          title: `Delete policy rule "${r.name}"?`,
-                          successText: `Deleted rule ${r.name}.`,
-                        })
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => void toggleRuleEnabled(r)}
+                      >
+                        {r.enabled ? 'Pause' : 'Enable'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Edit ${r.name}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setEditRule({
+                            id: r.id,
+                            name: r.name,
+                            kind: r.match.kinds?.[0] ?? '',
+                            domains: (r.match.domains ?? []).join(', '),
+                            effect: r.action.hardDeny
+                              ? 'deny'
+                              : r.action.forceMinTier === 'specialist'
+                                ? 'force_specialist'
+                                : 'force_owner',
+                            enabled: r.enabled,
+                          })
+                        }
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Delete ${r.name}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setPendingDelete({
+                            path: `/v1/cockpit/rules/${r.id}`,
+                            title: `Delete policy rule "${r.name}"?`,
+                            successText: `Deleted rule ${r.name}.`,
+                          })
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
                   </div>
                 ))
               )}
@@ -1368,28 +1771,239 @@ export default function PoliciesPage() {
                         {s.bodyMarkdown}
                       </div>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`Delete ${s.title}`}
-                      disabled={busy}
-                      onClick={() =>
-                        setPendingDelete({
-                          path: `/v1/cockpit/sops/${s.id}`,
-                          title: `Delete SOP "${s.title}"?`,
-                          successText: `Deleted SOP ${s.title}.`,
-                        })
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Edit ${s.title}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setEditSop({
+                            id: s.id,
+                            title: s.title,
+                            bodyMarkdown: s.bodyMarkdown,
+                          })
+                        }
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Delete ${s.title}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setPendingDelete({
+                            path: `/v1/cockpit/sops/${s.id}`,
+                            title: `Delete SOP "${s.title}"?`,
+                            successText: `Deleted SOP ${s.title}.`,
+                          })
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
                   </div>
                 ))
               )}
             </div>
           </Panel>
+          </div>
         </div>
       ) : null}
+
+      {/* Edit Vault Item Modal */}
+      <Modal
+        open={Boolean(editVaultItem)}
+        onClose={() => setEditVaultItem(null)}
+        title="Edit encrypted vault login"
+        subtitle="Leave password or TOTP blank to keep the existing encrypted value."
+        maxWidth="max-w-md"
+      >
+        {editVaultItem ? (
+          <form onSubmit={saveEditVaultItem} className="flex flex-col gap-3">
+            <Field label="Label">
+              <Input
+                required
+                value={editVaultItem.label}
+                onChange={(e) => setEditVaultItem({ ...editVaultItem, label: e.target.value })}
+              />
+            </Field>
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Domain">
+                <Input
+                  required
+                  value={editVaultItem.domain}
+                  onChange={(e) => setEditVaultItem({ ...editVaultItem, domain: e.target.value })}
+                />
+              </Field>
+              <Field label="Folder">
+                <Input
+                  value={editVaultItem.folder}
+                  onChange={(e) => setEditVaultItem({ ...editVaultItem, folder: e.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="New username (optional)">
+                <Input
+                  placeholder="Keep existing"
+                  value={editVaultItem.username}
+                  onChange={(e) => setEditVaultItem({ ...editVaultItem, username: e.target.value })}
+                />
+              </Field>
+              <Field label="New password (optional)">
+                <Input
+                  type="password"
+                  placeholder="Keep existing"
+                  value={editVaultItem.password}
+                  onChange={(e) => setEditVaultItem({ ...editVaultItem, password: e.target.value })}
+                />
+              </Field>
+            </div>
+            <Field label="New TOTP seed (optional)">
+              <Input
+                placeholder="Keep existing"
+                className="font-mono text-xs"
+                value={editVaultItem.totpSeed}
+                onChange={(e) => setEditVaultItem({ ...editVaultItem, totpSeed: e.target.value })}
+              />
+            </Field>
+            <div className="divide-y divide-[var(--ln)] pt-1">
+              <Switch
+                checked={editVaultItem.allowHqAutologin}
+                onChange={(v) => setEditVaultItem({ ...editVaultItem, allowHqAutologin: v })}
+                label="Allow HQ Supervisor auto-login"
+                description="Permits Tier 1 HQ to invoke Blind-Fill for this domain."
+              />
+              <Switch
+                checked={editVaultItem.humanOnly}
+                onChange={(v) => setEditVaultItem({ ...editVaultItem, humanOnly: v })}
+                label="Human-only credential"
+                description="Blocks automated HQ use; requires a human operator."
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setEditVaultItem(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                Save changes
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
+
+      {/* Edit Policy Rule Modal */}
+      <Modal
+        open={Boolean(editRule)}
+        onClose={() => setEditRule(null)}
+        title="Edit deterministic policy rule"
+        maxWidth="max-w-md"
+      >
+        {editRule ? (
+          <form onSubmit={saveEditRule} className="flex flex-col gap-3">
+            <Field label="Rule name">
+              <Input
+                required
+                minLength={2}
+                value={editRule.name}
+                onChange={(e) => setEditRule({ ...editRule, name: e.target.value })}
+              />
+            </Field>
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Request kind">
+                <Select
+                  value={editRule.kind}
+                  onChange={(e) => setEditRule({ ...editRule, kind: e.target.value })}
+                >
+                  <option value="">Any request kind</option>
+                  <option value="approval">Approval</option>
+                  <option value="login_required">Login / 2FA</option>
+                  <option value="human_task">Human task</option>
+                  <option value="blocker">Blocker</option>
+                  <option value="clarification">Clarification</option>
+                  <option value="refusal">Agent refusal</option>
+                </Select>
+              </Field>
+              <Field label="Domains (comma separated)">
+                <Input
+                  value={editRule.domains}
+                  onChange={(e) => setEditRule({ ...editRule, domains: e.target.value })}
+                />
+              </Field>
+            </div>
+            <Field label="Enforcement action">
+              <Select
+                value={editRule.effect}
+                onChange={(e) =>
+                  setEditRule({
+                    ...editRule,
+                    effect: e.target.value as 'force_owner' | 'force_specialist' | 'deny',
+                  })
+                }
+              >
+                <option value="force_owner">Require Owner approval</option>
+                <option value="force_specialist">Require Human Specialist or Owner</option>
+                <option value="deny">Hard deny (uphold refusal immediately)</option>
+              </Select>
+            </Field>
+            <Switch
+              checked={editRule.enabled}
+              onChange={(v) => setEditRule({ ...editRule, enabled: v })}
+              label="Rule enabled"
+              description="Disabled rules are ignored by the Policy Gate."
+            />
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setEditRule(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                Save rule
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
+
+      {/* Edit Standing SOP Modal */}
+      <Modal
+        open={Boolean(editSop)}
+        onClose={() => setEditSop(null)}
+        title="Edit standing SOP"
+        maxWidth="max-w-lg"
+      >
+        {editSop ? (
+          <form onSubmit={saveEditSop} className="flex flex-col gap-3">
+            <Field label="SOP title">
+              <Input
+                required
+                minLength={2}
+                value={editSop.title}
+                onChange={(e) => setEditSop({ ...editSop, title: e.target.value })}
+              />
+            </Field>
+            <Field label="Guidance (Markdown)">
+              <TextArea
+                required
+                minLength={5}
+                rows={7}
+                value={editSop.bodyMarkdown}
+                onChange={(e) => setEditSop({ ...editSop, bodyMarkdown: e.target.value })}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setEditSop(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                Save SOP
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
 
       <ConfirmDialog
         open={Boolean(pendingDelete)}

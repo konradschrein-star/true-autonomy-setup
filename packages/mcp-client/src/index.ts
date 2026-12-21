@@ -10,7 +10,7 @@ import { z } from 'zod';
  *   TRUE_AUTONOMY_API_KEY=ta_live_...
  *   TRUE_AUTONOMY_OWNER_NAME=Alex     (optional; defaults to "Owner")
  */
-const CLI_VERSION = '0.2.0';
+const CLI_VERSION = '0.5.0';
 const cliArgs = process.argv.slice(2);
 
 if (cliArgs.includes('--version') || cliArgs.includes('-v')) {

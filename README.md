@@ -25,14 +25,27 @@ When Claude Code, Codex, Cursor, Antigravity, or an autonomous browser agent get
 
 **True Autonomy** sits outside your agent runtimes as a **separate, multi-tenant, self-hostable trust boundary** that keeps agents autonomous without weakening guardrails:
 
+- **60-Second Guided Setup & One-Click `"Just Act"` Mode:** Pick your team shape (**Solo Operator**, **Operator + VAs**, or **Ops Team**) and autonomy posture (**Ask Me First**, **Guided**, **High Autonomy**, or one-click **Just Act**). Watch a real-time Policy Gate preview show what auto-resolves vs. what pings you, then fire a live `$25` verification test in under a minute.
 - **Opaque Owner Facade:** Calling agents only ever see 3 verbs (`contact_owner`, `check_owner_reply`, `cancel_owner_request`) addressed directly to your configured **Owner Display Name** (e.g. `Owner` or `Alex`). Workers never know whether a reply came from your Tier 1 HQ Supervisor, a vetted VA, or you personally.
-- **Deterministic Pre-LLM Policy Gate:** Hard rules execute in TypeScript + Zod *before* any AI acts — 24h rolling spend ceilings (defeating split-spend bypasses), irreversible commitment gates, CAPTCHA/Passkey human-only routing, Agent Refusal clamping, and Off-Hours schedules.
+- **Deterministic Pre-LLM Policy Gate + Dry-Run Sandbox:** Hard rules execute in TypeScript + Zod *before* any AI acts — 24h rolling spend ceilings (defeating split-spend bypasses), per-API-key spend and hourly rate quotas, irreversible commitment gates, CAPTCHA/Passkey human-only routing, Agent Refusal clamping, and Off-Hours schedules. Test any hypothetical scenario live in the **Policy Gate Sandbox** with zero database writes.
 - **3-Tier Resolution Ladder + One-Button Global Kill Switch:**
-  1. **Tier 1 — HQ Supervisor:** Plug in any OpenAI-compatible / Ollama / Anthropic / Gemini model or your own self-hosted runner (Codex, Claude Code, custom computer-use agent) backed by versioned Standing SOPs.
+  1. **Tier 1 — HQ Supervisor:** Plug in any OpenAI-compatible / Ollama / Anthropic / OpenRouter model or your own self-hosted runner ([`examples/hq-runner`](./examples/hq-runner)) backed by versioned Standing SOPs (or let `"Just Act"` fast-path reversible routine approvals inside your Policy Envelope immediately).
   2. **Tier 2 — Human Specialists (3 Trust Tiers):** Dispatch External Pros, Vetted Contractors/VAs, or Core Ops via a **zero-login web portal** with SLA breach auto-escalation and Policy Gate handback re-validation.
-  3. **Tier 3 — Owner:** Interactive **Telegram** alerts (inline buttons, direct screen links, `/kill` command) + **Bark iOS Critical Ring** (`level=critical`, 30s repeating phone ring — zero SMS costs), honoring configurable **Off-Hours** and a **Strict Sleep** toggle.
+  3. **Tier 3 — Owner:** Interactive **Telegram** (inline buttons, reply-to-message, `/status`, `/kill`), native **Slack** (Block Kit Approve/Terminate callbacks), **Discord** rich embeds, and **Bark iOS Critical Ring** (`level=critical`, 30s repeating phone ring — zero SMS costs), honoring configurable **Off-Hours** and **Strict Sleep**.
 - **Zero-Knowledge Login Broker & Managed noVNC Proxy:** Connect live **Bitwarden / Vaultwarden (`bw serve`, zero two-way sync)** or the built-in AES-256-GCM Vault + verification email OTP ingress. Payment cards (`type = 3`) are permanently hard-blocked. VAs and privileged HQ agents authenticate via **server-side RFB Blind-Fill** into single-use, SSRF-protected noVNC streams — neither worker agents nor VAs ever see plaintext passwords or TOTP seeds — then click **Hand back to AI** to sever the link and resume the worker.
-- **Tamper-Evident Audit Log:** Every policy verdict, Blind-Fill, handback, refusal, and Kill Switch event is recorded in a SHA-256 hash-chained append-only PostgreSQL ledger.
+- **Commercial Security & Auditability:** `HttpOnly` cookie session auth (zero URL token leaks on SSE), Owner/Operator **TOTP 2FA**, global **"Sign out all devices"** revocation, single-use **Operator Magic Invite Links**, horizontal multi-replica SSE via PostgreSQL `LISTEN/NOTIFY`, and a SHA-256 hash-chained append-only PostgreSQL audit ledger with CSV/JSON compliance export.
+
+---
+
+## Product Preview
+
+| 60-Second Guided Setup & One-Click "Just Act" | Overview Command Center |
+| :---: | :---: |
+| ![True Autonomy Guided Setup & Just Act](./docs/assets/cockpit-wizard-just-act.png) | ![True Autonomy Overview Command Center](./docs/assets/cockpit-overview.png) |
+
+| Policy Gate Dry-Run Sandbox & Custom Rules | Split-Screen Control Plane Auth |
+| :---: | :---: |
+| ![True Autonomy Policy Gate Dry-Run Sandbox](./docs/assets/cockpit-policies-sandbox.png) | ![True Autonomy Control Plane Auth](./docs/assets/cockpit-auth.png) |
 
 ---
 
@@ -54,16 +67,18 @@ flowchart LR
 
 ## 60-Second Self-Hosted Quickstart
 
-### Option A: Full-Stack Docker Compose (Postgres 17 + Server + Web Cockpit + noVNC)
+### Option A: Prebuilt Docker Image (GHCR) or Docker Compose (Postgres 17 + Server + Web Cockpit + noVNC)
 
 ```bash
 git clone https://github.com/konradschrein-star/true-autonomy-setup.git true-autonomy
 cd true-autonomy
 node scripts/setup.mjs
 docker compose up -d --build
+# Or pull the prebuilt multi-arch release image:
+# docker pull ghcr.io/konradschrein-star/true-autonomy:latest
 ```
 
-Open **`http://localhost:7941`**, create your workspace, choose your **Owner display name**, and click **Simulate escalation** in **Inbox**.
+Open **`http://localhost:7941`**, create your workspace, pick your team size and autonomy preset (including one-click **Just Act**), and fire the built-in `$25` verification test.
 
 ### Option B: Local Development (Node 22 + pnpm 10)
 
@@ -72,6 +87,7 @@ node scripts/setup.mjs
 docker compose up -d postgres
 pnpm install
 pnpm test       # Vitest + PGlite real Postgres + live RFB proxy + brand audit
+pnpm test:e2e   # Real headless Chromium Playwright E2E across the built web app
 pnpm dev:server # Control plane + MCP + noVNC proxy on http://127.0.0.1:7940
 pnpm dev:web    # Cockpit + Zero-Login Portal on http://127.0.0.1:7941
 ```
@@ -80,15 +96,15 @@ pnpm dev:web    # Cockpit + Zero-Login Portal on http://127.0.0.1:7941
 
 ## Connect Your Agents (MCP)
 
-Build the zero-knowledge stdio bridge once (`pnpm --filter true-autonomy-mcp build`), mint an API key in **Setup and agents**, and add:
+Mint a scoped API key (optionally with per-agent spend and hourly request quotas) in **Quick setup** or **Setup & agents**, then paste:
 
 ### Claude Code (`~/.claude.json`) / Antigravity / Cursor
 ```json
 {
   "mcpServers": {
     "owner": {
-      "command": "node",
-      "args": ["/path/to/true-autonomy/packages/mcp-client/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "true-autonomy-mcp"],
       "env": {
         "TRUE_AUTONOMY_URL": "http://127.0.0.1:7940",
         "TRUE_AUTONOMY_API_KEY": "ta_live_...",
@@ -102,8 +118,8 @@ Build the zero-knowledge stdio bridge once (`pnpm --filter true-autonomy-mcp bui
 ### Codex CLI (`~/.codex/config.toml`)
 ```toml
 [mcp_servers.owner]
-command = "node"
-args = ["/path/to/true-autonomy/packages/mcp-client/dist/index.js"]
+command = "npx"
+args = ["-y", "true-autonomy-mcp"]
 
 [mcp_servers.owner.env]
 TRUE_AUTONOMY_URL = "http://127.0.0.1:7940"
@@ -111,7 +127,9 @@ TRUE_AUTONOMY_API_KEY = "ta_live_..."
 TRUE_AUTONOMY_OWNER_NAME = "Owner"
 ```
 
-Cockpit -> **Setup and agents** also generates a ready-to-paste `AGENTS.md` / `CLAUDE.md` rule interpolated with your chosen **Owner display name**.
+> **Local clone fallback:** If you prefer running directly from a local build instead of `npx`, build once with `pnpm --filter true-autonomy-mcp build` and set `"command": "node"`, `"args": ["/path/to/true-autonomy/packages/mcp-client/dist/index.js"]`. Verify connectivity anytime with `npx -y true-autonomy-mcp --test`.
+
+Cockpit -> **Setup & agents** also generates a ready-to-paste `AGENTS.md` / `CLAUDE.md` rule interpolated with your chosen **Owner display name**.
 
 ---
 
@@ -123,6 +141,7 @@ Cockpit -> **Setup and agents** also generates a ready-to-paste `AGENTS.md` / `C
 | [`packages/server`](./packages/server) | Hono REST + stateless MCP server, `ManagedNoVncProxy` (single-use tokens + RFB Blind-Fill), `PgBossScheduler`, Telegram/Bark/Resend/Webhook, Bitwarden & Email OTP adapters |
 | [`packages/web`](./packages/web) | Next.js 15 Owner Cockpit + Zero-Login Specialist & Login Portal (Obsidian / Gallery architectural UI) |
 | [`packages/mcp-client`](./packages/mcp-client) | Thin zero-knowledge stdio MCP wrapper (`true-autonomy-mcp`) |
+| [`examples/hq-runner`](./examples/hq-runner) | Zero-dependency reference self-hosted Tier 1 HQ Supervisor runner (`external_runner`) |
 
 ---
 

@@ -25,8 +25,10 @@ import { and, eq } from 'drizzle-orm';
 import type {
   BarkConfig,
   ChannelDispatcher,
+  DiscordConfig,
   EscalationNotificationPayload,
   ResendConfig,
+  SlackConfig,
   TelegramConfig,
 } from '../adapters/channels.js';
 import type { HqAgentAdapter, HqRuntimeConfig } from '../adapters/hq-supervisor.js';
@@ -120,6 +122,7 @@ export class TriageCoordinator {
   private readonly publicBaseUrl: string;
   private readonly publicApiUrl: string;
   private readonly now: () => Date;
+  private externalEventPublisher: ((tenantId: string, event: Record<string, unknown>) => void) | null = null;
 
   constructor(private readonly deps: TriageCoordinatorDeps) {
     this.events.setMaxListeners(500);
@@ -191,12 +194,24 @@ export class TriageCoordinator {
     }
   }
 
+  attachExternalEventPublisher(
+    publisher: (tenantId: string, event: Record<string, unknown>) => void,
+  ): void {
+    this.externalEventPublisher = publisher;
+  }
+
+  receiveExternalTenantEvent(tenantId: string, event: Record<string, unknown>): void {
+    this.events.emit(`tenant:${tenantId}`, event);
+  }
+
   emitTenantEvent(tenantId: string, type: string, data: Record<string, unknown> = {}): void {
-    this.events.emit(`tenant:${tenantId}`, {
+    const payload: Record<string, unknown> = {
       type,
       timestamp: this.now().toISOString(),
       ...data,
-    });
+    };
+    this.events.emit(`tenant:${tenantId}`, payload);
+    this.externalEventPublisher?.(tenantId, payload);
   }
 
   subscribeTenantEvents(
@@ -663,6 +678,10 @@ export class TriageCoordinator {
         if (shouldRing) {
           await this.deps.channels.sendBark(ch.config as BarkConfig, notif);
         }
+      } else if (ch.kind === 'slack') {
+        await this.deps.channels.sendSlack?.(ch.config as SlackConfig, notif);
+      } else if (ch.kind === 'discord') {
+        await this.deps.channels.sendDiscord?.(ch.config as DiscordConfig, notif);
       } else if (ch.kind === 'webhook') {
         const w = ch.config as { url: string; secret: string };
         await this.deps.channels.sendSignedWebhook(w.url, w.secret, notif);

@@ -1,8 +1,10 @@
+import { createHmac } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import {
   bootstrapDatabase,
   createPgliteDb,
   generateMasterKekHex,
+  generateTotpCode,
   hashPassword,
   tenantMemberships,
   users,
@@ -46,6 +48,10 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     const db = createPgliteDb(pgClient);
     await bootstrapDatabase(pgClient);
 
+    const slackCalls: EscalationNotificationPayload[] = [];
+    const discordCalls: EscalationNotificationPayload[] = [];
+    const transactionalEmails: { toEmail: string; subject: string; html: string }[] = [];
+
     const fakeChannels: ChannelDispatcher = {
       async sendTelegram(_cfg, payload) {
         telegramCalls.push(payload);
@@ -66,7 +72,19 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
         barkCalls.push(payload);
         return { ok: true, channel: 'bark', status: 200 };
       },
+      async sendSlack(_cfg, payload) {
+        slackCalls.push(payload);
+        return { ok: true, channel: 'slack', status: 200 };
+      },
+      async sendDiscord(_cfg, payload) {
+        discordCalls.push(payload);
+        return { ok: true, channel: 'discord', status: 200 };
+      },
       async sendResendEmail() {
+        return { ok: true, channel: 'resend', status: 200 };
+      },
+      async sendResendTransactionalEmail(_cfg, params) {
+        transactionalEmails.push(params);
         return { ok: true, channel: 'resend', status: 200 };
       },
       async sendSignedWebhook() {
@@ -1206,5 +1224,413 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     expect(verifyJson.checkedEntries).toBeGreaterThanOrEqual(4);
 
     await localPg.close();
+  });
+
+  it('supports v0.5.0 HttpOnly cookie auth, logout-all revocation, TOTP 2FA, magic operator invites, Slack/Discord + test, inline PATCH edits, Policy Sandbox, per-agent quotas & stats, and workspace deletion', async () => {
+    // 1. Signup sets HttpOnly ta_session cookie; cookie authenticates /v1/auth/me without Bearer header
+    const signupRes = await runtime.app.request('/v1/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'v05-owner@example.com',
+        password: 'StrongPassword!5',
+        displayName: 'V05 Owner',
+        workspaceName: 'V05 Operations',
+        ownerDisplayName: 'Owner',
+      }),
+    });
+    expect(signupRes.status).toBe(201);
+    const setCookie = signupRes.headers.get('set-cookie') ?? '';
+    expect(setCookie).toContain('ta_session=');
+    expect(setCookie).toContain('HttpOnly');
+    const sessionCookie = setCookie.split(';')[0]!;
+    const signupJson = (await signupRes.json()) as { token: string; tenant: { slug: string } };
+    const tenantSlug = signupJson.tenant.slug;
+
+    const meCookieRes = await runtime.app.request('/v1/auth/me', {
+      headers: { Cookie: sessionCookie },
+    });
+    expect(meCookieRes.status).toBe(200);
+    const meCookieJson = (await meCookieRes.json()) as { user: { totpEnabled: boolean } };
+    expect(meCookieJson.user.totpEnabled).toBe(false);
+
+    // 2. Full TOTP 2FA setup -> enable -> login challenge -> verify -> disable
+    const setup2faRes = await runtime.app.request('/v1/auth/2fa/setup', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie },
+    });
+    expect(setup2faRes.status).toBe(200);
+    const { secret: totpSecret, otpauthUri } = (await setup2faRes.json()) as {
+      secret: string;
+      otpauthUri: string;
+    };
+    expect(totpSecret.length).toBeGreaterThanOrEqual(16);
+    expect(otpauthUri).toContain('otpauth://totp/');
+
+    const validTotp = generateTotpCode(totpSecret, Date.now()).code;
+    const enable2faRes = await runtime.app.request('/v1/auth/2fa/enable', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: validTotp }),
+    });
+    expect(enable2faRes.status).toBe(200);
+
+    // Login now requires 2FA challenge instead of issuing a session immediately
+    const login2faRes = await runtime.app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'v05-owner@example.com', password: 'StrongPassword!5' }),
+    });
+    expect(login2faRes.status).toBe(200);
+    const login2faJson = (await login2faRes.json()) as {
+      requiresTwoFactor?: boolean;
+      challengeToken?: string;
+    };
+    expect(login2faJson.requiresTwoFactor).toBe(true);
+    expect(login2faJson.challengeToken).toBeTruthy();
+
+    const verify2faRes = await runtime.app.request('/v1/auth/2fa/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        challengeToken: login2faJson.challengeToken,
+        code: generateTotpCode(totpSecret, Date.now()).code,
+      }),
+    });
+    expect(verify2faRes.status).toBe(200);
+    const verifiedCookie = (verify2faRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+    expect(verifiedCookie).toContain('ta_session=');
+
+    // Disable 2FA cleanly
+    const disable2faRes = await runtime.app.request('/v1/auth/2fa/disable', {
+      method: 'POST',
+      headers: { Cookie: verifiedCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currentPassword: 'StrongPassword!5',
+        code: generateTotpCode(totpSecret, Date.now()).code,
+      }),
+    });
+    expect(disable2faRes.status).toBe(200);
+
+    // 3. Logout-all increments sessionVersion and immediately revokes older tokens!
+    const logoutAllRes = await runtime.app.request('/v1/auth/logout-all', {
+      method: 'POST',
+      headers: { Cookie: verifiedCookie },
+    });
+    expect(logoutAllRes.status).toBe(200);
+
+    const revokedMeRes = await runtime.app.request('/v1/auth/me', {
+      headers: { Authorization: `Bearer ${signupJson.token}` },
+    });
+    expect(revokedMeRes.status).toBe(401);
+
+    // Re-login after logout-all to obtain fresh session cookie (sv=2)
+    const reloginRes = await runtime.app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'v05-owner@example.com', password: 'StrongPassword!5' }),
+    });
+    expect(reloginRes.status).toBe(200);
+    const activeCookie = (reloginRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+
+    // 4. Operator magic invite link -> accept via /v1/auth/reset-password -> login works
+    const inviteRes = await runtime.app.request('/v1/cockpit/members/invite', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'invited-ops@example.com',
+        displayName: 'Invited Ops',
+        role: 'core_ops',
+      }),
+    });
+    expect(inviteRes.status).toBe(201);
+    const { inviteUrl } = (await inviteRes.json()) as { inviteUrl: string };
+    const inviteToken = new URL(inviteUrl).searchParams.get('token')!;
+    expect(inviteToken.length).toBeGreaterThan(20);
+
+    const acceptRes = await runtime.app.request('/v1/auth/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: inviteToken, newPassword: 'InvitedOpsPassword!9' }),
+    });
+    expect(acceptRes.status).toBe(200);
+
+    const opsLoginRes = await runtime.app.request('/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'invited-ops@example.com', password: 'InvitedOpsPassword!9' }),
+    });
+    expect(opsLoginRes.status).toBe(200);
+
+    // 5. Native Slack & Discord channels + universal test + Slack HMAC interactive callback
+    const slackSigningSecret = 'slack-signing-secret-v05-test';
+    const slackAddRes = await runtime.app.request('/v1/cockpit/channels', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'slack',
+        label: 'Ops Slack',
+        routingRole: 'owner_normal',
+        config: {
+          botToken: 'xoxb-fake-token',
+          channelId: 'C0123456',
+          signingSecret: slackSigningSecret,
+        },
+      }),
+    });
+    expect(slackAddRes.status).toBe(201);
+    const { channel: slackChannel } = (await slackAddRes.json()) as { channel: { id: string } };
+
+    const discordAddRes = await runtime.app.request('/v1/cockpit/channels', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'discord',
+        label: 'Ops Discord',
+        routingRole: 'owner_normal',
+        config: { webhookUrl: 'https://discord.com/api/webhooks/123/abc' },
+      }),
+    });
+    expect(discordAddRes.status).toBe(201);
+    const { channel: discordChannel } = (await discordAddRes.json()) as {
+      channel: { id: string };
+    };
+
+    const testSlackRes = await runtime.app.request(`/v1/cockpit/channels/${slackChannel.id}/test`, {
+      method: 'POST',
+      headers: { Cookie: activeCookie },
+    });
+    expect(testSlackRes.status).toBe(200);
+    const testDiscordRes = await runtime.app.request(
+      `/v1/cockpit/channels/${discordChannel.id}/test`,
+      { method: 'POST', headers: { Cookie: activeCookie } },
+    );
+    expect(testDiscordRes.status).toBe(200);
+
+    // 6. Inline PATCH edits (SOP, Rule, Specialist, Vault item) + Policy Gate Dry-Run Sandbox
+    const sopCreate = await runtime.app.request('/v1/cockpit/sops', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug: 'edit-me-sop',
+        title: 'Original SOP',
+        bodyMarkdown: 'Original guidance text here.',
+      }),
+    });
+    const { sop } = (await sopCreate.json()) as { sop: { id: string } };
+    const sopPatch = await runtime.app.request(`/v1/cockpit/sops/${sop.id}`, {
+      method: 'PATCH',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Updated SOP Title', bodyMarkdown: 'Updated SOP body text.' }),
+    });
+    expect(sopPatch.status).toBe(200);
+
+    const ruleCreate = await runtime.app.request('/v1/cockpit/rules', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Block evil.example',
+        match: { domains: ['evil.example'] },
+        action: { hardDeny: true },
+      }),
+    });
+    const { rule } = (await ruleCreate.json()) as { rule: { id: string } };
+
+    // Policy Gate Dry-Run Sandbox reflects custom hardDeny rule with ZERO DB writes!
+    const simDeny = await runtime.app.request('/v1/cockpit/policy/simulate', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'approval',
+        targetDomain: 'evil.example',
+        spendEstimateCents: 0,
+      }),
+    });
+    expect(simDeny.status).toBe(200);
+    const simDenyJson = (await simDeny.json()) as { envelope: { hardDenied: boolean } };
+    expect(simDenyJson.envelope.hardDenied).toBe(true);
+
+    // Disable rule via PATCH -> sandbox no longer denies!
+    const rulePatch = await runtime.app.request(`/v1/cockpit/rules/${rule.id}`, {
+      method: 'PATCH',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(rulePatch.status).toBe(200);
+
+    const simAfterDisable = await runtime.app.request('/v1/cockpit/policy/simulate', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'approval',
+        targetDomain: 'evil.example',
+        spendEstimateCents: 0,
+      }),
+    });
+    const simAfterJson = (await simAfterDisable.json()) as { envelope: { hardDenied: boolean } };
+    expect(simAfterJson.envelope.hardDenied).toBe(false);
+
+    // Specialist & Vault Item PATCH
+    const specCreate = await runtime.app.request('/v1/cockpit/specialists', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        displayName: 'VA One',
+        email: 'va1@example.com',
+        trustTier: 'vetted_contractor',
+        maxSpendCents: 2500,
+      }),
+    });
+    const { specialist } = (await specCreate.json()) as { specialist: { id: string } };
+    const specPatch = await runtime.app.request(`/v1/cockpit/specialists/${specialist.id}`, {
+      method: 'PATCH',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'VA Senior', maxSpendCents: 10000 }),
+    });
+    expect(specPatch.status).toBe(200);
+
+    const vaultCreate = await runtime.app.request('/v1/cockpit/vault-items', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: 'Staging App',
+        domain: 'staging.example.com',
+        username: 'ops',
+        password: 'secret-password',
+      }),
+    });
+    const { item: vaultItem } = (await vaultCreate.json()) as { item: { id: string } };
+    const vaultPatch = await runtime.app.request(`/v1/cockpit/vault-items/${vaultItem.id}`, {
+      method: 'PATCH',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'Staging App Updated', allowHqAutologin: true }),
+    });
+    expect(vaultPatch.status).toBe(200);
+
+    // 7. Per-agent key quotas (maxSpendCents -> 403, maxRequestsPerHour -> 429) & Slack callback resolution
+    const keyRes = await runtime.app.request('/v1/cockpit/api-keys', {
+      method: 'POST',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: 'quota-worker',
+        maxSpendCents: 5000,
+        maxRequestsPerHour: 1,
+      }),
+    });
+    expect(keyRes.status).toBe(201);
+    const { id: keyId, plaintextKey: workerKey } = (await keyRes.json()) as {
+      id: string;
+      plaintextKey: string;
+    };
+
+    // Over-spend blocked by per-key quota (403)
+    const overSpendRes = await runtime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${workerKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'quota-overspend-01',
+        kind: 'approval',
+        summary: 'Over key limit spend',
+        spend_estimate_cents: 9000,
+        wait_seconds: 0,
+      }),
+    });
+    expect(overSpendRes.status).toBe(403);
+
+    // Valid request succeeds (1 of 1 per hour) -> resolves via Slack interactive webhook!
+    const validReqRes = await runtime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${workerKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'quota-valid-slack-01',
+        kind: 'approval',
+        urgency: 'high',
+        summary: 'Approve $20 server renewal',
+        spend_estimate_cents: 2000,
+        irreversible: true,
+        wait_seconds: 0,
+      }),
+    });
+    expect(validReqRes.status).toBe(201);
+    const { request_id: slackEscId } = (await validReqRes.json()) as { request_id: string };
+
+    // Second request in same hour hits per-key rate limit (429)
+    const rateLimitedRes = await runtime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${workerKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'quota-second-req-02',
+        kind: 'approval',
+        summary: 'Second request over hourly quota',
+        spend_estimate_cents: 0,
+        wait_seconds: 0,
+      }),
+    });
+    expect(rateLimitedRes.status).toBe(429);
+
+    // Raise quota via PATCH /v1/cockpit/api-keys/:id & check agent-stats
+    const keyPatch = await runtime.app.request(`/v1/cockpit/api-keys/${keyId}`, {
+      method: 'PATCH',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'quota-worker-pro', maxRequestsPerHour: 50 }),
+    });
+    expect(keyPatch.status).toBe(200);
+
+    const statsRes = await runtime.app.request('/v1/cockpit/agent-stats', {
+      headers: { Cookie: activeCookie },
+    });
+    expect(statsRes.status).toBe(200);
+    const statsJson = (await statsRes.json()) as {
+      agents: { id: string; label: string; totalRequests: number }[];
+    };
+    const keyStat = statsJson.agents.find((a) => a.id === keyId);
+    expect(keyStat?.label).toBe('quota-worker-pro');
+    expect(keyStat?.totalRequests).toBe(1);
+
+    // Slack HMAC-SHA256 interactive callback resolves escalation!
+    const tsSec = Math.floor(Date.now() / 1000).toString();
+    const slackPayload = new URLSearchParams({
+      payload: JSON.stringify({
+        user: { id: 'U123', username: 'owner' },
+        actions: [{ action_id: 'ta_approve', value: slackEscId }],
+      }),
+    }).toString();
+    const sigHex = createHmac('sha256', slackSigningSecret)
+      .update(`v0:${tsSec}:${slackPayload}`)
+      .digest('hex');
+
+    const slackCbRes = await runtime.app.request(`/v1/webhooks/slack/${tenantSlug}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Slack-Request-Timestamp': tsSec,
+        'X-Slack-Signature': `v0=${sigHex}`,
+      },
+      body: slackPayload,
+    });
+    expect(slackCbRes.status).toBe(200);
+
+    const afterSlack = (await (
+      await runtime.app.request(`/v1/owner/requests/${slackEscId}`, {
+        headers: { Authorization: `Bearer ${workerKey}` },
+      })
+    ).json()) as { status: string; directive?: { type: string } };
+    expect(afterSlack.status).toBe('directive_ready');
+    expect(afterSlack.directive?.type).toBe('approved');
+
+    // 8. Workspace Deletion requires exact slug + password
+    const badDel = await runtime.app.request('/v1/cockpit/workspace', {
+      method: 'DELETE',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmSlug: 'wrong-slug', password: 'StrongPassword!5' }),
+    });
+    expect(badDel.status).toBe(400);
+
+    const okDel = await runtime.app.request('/v1/cockpit/workspace', {
+      method: 'DELETE',
+      headers: { Cookie: activeCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmSlug: tenantSlug, password: 'StrongPassword!5' }),
+    });
+    expect(okDel.status).toBe(200);
   });
 });

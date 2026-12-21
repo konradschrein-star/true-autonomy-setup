@@ -8,7 +8,10 @@ import {
   CheckCircle2,
   Copy,
   Key,
+  Link2,
   Mail,
+  MessageSquare,
+  Pencil,
   Plus,
   RefreshCw,
   Send,
@@ -27,6 +30,7 @@ import {
   ConfirmDialog,
   Field,
   Input,
+  Modal,
   Panel,
   Select,
   Skeleton,
@@ -34,6 +38,7 @@ import {
 } from '@/components/ui';
 import { apiRequest, resolveApiBase } from '@/lib/api';
 import {
+  centsToDollarsInput,
   dollarsInputToCents,
   formatCentsUsd,
   formatRelativeTime,
@@ -54,9 +59,11 @@ interface SetupData {
     id: string;
     displayName: string;
     email: string;
+    telegramChatId?: string | null;
     trustTier: string;
     skills: string[];
     maxSpendCents: number;
+    slaMinutes?: number;
   }[];
   channels: { id: string; kind: string; label: string; routingRole: string; enabled: boolean }[];
   apiKeys: {
@@ -64,10 +71,26 @@ interface SetupData {
     label: string;
     keyPrefix: string;
     webhookUrl?: string | null;
+    maxSpendCents?: number | null;
+    maxRequestsPerHour?: number | null;
     lastUsedAt?: string | null;
     createdAt: string;
   }[];
   agentsMdSnippet: string;
+}
+
+interface AgentStatRow {
+  id: string;
+  label: string;
+  keyPrefix: string;
+  maxSpendCents: number | null;
+  maxRequestsPerHour: number | null;
+  totalRequests: number;
+  openRequests: number;
+  hqAutoResolved: number;
+  ownerResolved: number;
+  refusals: number;
+  spent24hCents: number;
 }
 
 interface DiagnosticsPayload {
@@ -140,25 +163,56 @@ export default function SetupPage() {
   const [tgChatId, setTgChatId] = useState('');
   const [barkUrl, setBarkUrl] = useState('https://api.day.app/push');
   const [barkDeviceKey, setBarkDeviceKey] = useState('');
+  const [slackBotToken, setSlackBotToken] = useState('');
+  const [slackChannelId, setSlackChannelId] = useState('');
+  const [slackSigningSecret, setSlackSigningSecret] = useState('');
+  const [slackWebhookUrl, setSlackWebhookUrl] = useState('');
+  const [discordWebhookUrl, setDiscordWebhookUrl] = useState('');
   const [resendApiKey, setResendApiKey] = useState('');
   const [resendFrom, setResendFrom] = useState('');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [webhookSecret, setWebhookSecret] = useState('');
 
-  // Team members
+  // Team members (Magic Invite Link)
   const [members, setMembers] = useState<
     { userId: string; email: string; displayName: string; role: string }[]
   >([]);
   const [memberEmail, setMemberEmail] = useState('');
   const [memberName, setMemberName] = useState('');
-  const [memberPassword, setMemberPassword] = useState('');
   const [memberRole, setMemberRole] = useState<'core_ops' | 'owner'>('core_ops');
+  const [lastInvite, setLastInvite] = useState<{ url: string; emailed: boolean; email: string } | null>(
+    null,
+  );
 
-  // API key state
+  // API key & per-agent fleet stats state
+  const [agentStats, setAgentStats] = useState<Record<string, AgentStatRow>>({});
   const [keyLabel, setKeyLabel] = useState('');
   const [keyWebhookUrl, setKeyWebhookUrl] = useState('');
   const [keyWebhookSecret, setKeyWebhookSecret] = useState('');
+  const [keyMaxSpendDollars, setKeyMaxSpendDollars] = useState('');
+  const [keyMaxReqHr, setKeyMaxReqHr] = useState('');
   const [newApiKey, setNewApiKey] = useState<string | null>(null);
+
+  // Edit Modals
+  const [editKey, setEditKey] = useState<{
+    id: string;
+    label: string;
+    webhookUrl: string;
+    webhookSecret: string;
+    maxSpendDollars: string;
+    maxRequestsPerHour: string;
+  } | null>(null);
+
+  const [editSpec, setEditSpec] = useState<{
+    id: string;
+    displayName: string;
+    email: string;
+    telegramChatId: string;
+    trustTier: 'external_pro' | 'vetted_contractor' | 'core_ops';
+    maxSpendDollars: string;
+    skills: string;
+    slaMinutes: string;
+  } | null>(null);
 
   useEffect(() => {
     setApiBase(resolveApiBase());
@@ -187,7 +241,7 @@ export default function SetupPage() {
 
   const load = useCallback(async () => {
     try {
-      const [res, membersRes, presetsRes] = await Promise.all([
+      const [res, membersRes, presetsRes, statsRes] = await Promise.all([
         apiRequest<SetupData>('/v1/cockpit/settings'),
         apiRequest<{
           members: { userId: string; email: string; displayName: string; role: string }[];
@@ -195,10 +249,18 @@ export default function SetupPage() {
         apiRequest<{ hqProviderPresets?: HqProviderPreset[] }>('/v1/cockpit/presets').catch(
           () => ({ hqProviderPresets: [] }),
         ),
+        apiRequest<{ agents?: AgentStatRow[] }>('/v1/cockpit/agent-stats').catch(() => ({
+          agents: [],
+        })),
       ]);
       setData(res);
       setMembers(membersRes.members);
       setHqPresets(presetsRes.hqProviderPresets ?? []);
+      const statMap: Record<string, AgentStatRow> = {};
+      for (const st of statsRes.agents ?? []) {
+        statMap[st.id] = st;
+      }
+      setAgentStats(statMap);
       if (res.hqConfig) {
         setHqAdapterKind(res.hqConfig.adapterKind);
         setHqProvider(res.hqConfig.provider);
@@ -361,6 +423,72 @@ export default function SetupPage() {
     }
   }
 
+  async function addSlack(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const cfg: Record<string, string> = {};
+      if (slackBotToken.trim()) cfg.botToken = slackBotToken.trim();
+      if (slackChannelId.trim()) cfg.channelId = slackChannelId.trim();
+      if (slackSigningSecret.trim()) cfg.signingSecret = slackSigningSecret.trim();
+      if (slackWebhookUrl.trim()) cfg.webhookUrl = slackWebhookUrl.trim();
+      await apiRequest('/v1/cockpit/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'slack',
+          label: 'Owner Slack',
+          routingRole: 'owner_normal',
+          config: cfg,
+        }),
+      });
+      setSlackBotToken('');
+      setSlackChannelId('');
+      setSlackSigningSecret('');
+      setSlackWebhookUrl('');
+      toast.success('Slack channel connected.');
+      await load();
+    } catch (err) {
+      toast.error('Failed to save Slack channel', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addDiscord(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await apiRequest('/v1/cockpit/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'discord',
+          label: 'Owner Discord',
+          routingRole: 'owner_normal',
+          config: { webhookUrl: discordWebhookUrl.trim() },
+        }),
+      });
+      setDiscordWebhookUrl('');
+      toast.success('Discord webhook channel connected.');
+      await load();
+    } catch (err) {
+      toast.error('Failed to save Discord channel', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testChannelById(id: string, label: string) {
+    setBusy(true);
+    try {
+      await apiRequest(`/v1/cockpit/channels/${id}/test`, { method: 'POST' });
+      toast.success(`Test alert delivered to ${label}`);
+    } catch (err) {
+      toast.error(`Test failed for ${label}`, err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function addWebhookChannel(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -415,26 +543,67 @@ export default function SetupPage() {
     }
   }
 
-  async function addMember(e: FormEvent) {
+  async function saveEditSpecialist(e: FormEvent) {
+    e.preventDefault();
+    if (!editSpec) return;
+    setBusy(true);
+    try {
+      await apiRequest(`/v1/cockpit/specialists/${editSpec.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          displayName: editSpec.displayName.trim(),
+          email: editSpec.email.trim(),
+          telegramChatId: editSpec.telegramChatId.trim() || null,
+          trustTier: editSpec.trustTier,
+          maxSpendCents: dollarsInputToCents(editSpec.maxSpendDollars),
+          slaMinutes: Math.max(5, Number.parseInt(editSpec.slaMinutes || '30', 10) || 30),
+          skills: editSpec.skills
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      });
+      setEditSpec(null);
+      toast.success('Specialist updated.');
+      await load();
+    } catch (err) {
+      toast.error('Failed to update specialist', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function inviteMember(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     try {
-      await apiRequest('/v1/cockpit/members', {
+      const res = await apiRequest<{
+        inviteUrl: string;
+        emailed: boolean;
+        member: { email: string };
+      }>('/v1/cockpit/members/invite', {
         method: 'POST',
         body: JSON.stringify({
           email: memberEmail.trim(),
           displayName: memberName.trim(),
-          password: memberPassword,
           role: memberRole,
         }),
       });
+      setLastInvite({
+        url: res.inviteUrl,
+        emailed: res.emailed,
+        email: res.member.email,
+      });
       setMemberEmail('');
       setMemberName('');
-      setMemberPassword('');
-      toast.success('Cockpit operator account created.');
+      toast.success(
+        res.emailed
+          ? 'Operator invited & email sent'
+          : 'Operator invite link generated (copy below)',
+      );
       await load();
     } catch (err) {
-      toast.error('Failed to add operator', err instanceof Error ? err.message : undefined);
+      toast.error('Failed to invite operator', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -444,10 +613,19 @@ export default function SetupPage() {
     e.preventDefault();
     setBusy(true);
     try {
-      const payload: Record<string, string> = { label: keyLabel.trim() };
+      const payload: Record<string, unknown> = { label: keyLabel.trim() };
       if (keyWebhookUrl.trim()) {
         payload.webhookUrl = keyWebhookUrl.trim();
         payload.webhookSecret = keyWebhookSecret.trim();
+      }
+      if (keyMaxSpendDollars.trim()) {
+        payload.maxSpendCents = dollarsInputToCents(keyMaxSpendDollars);
+      }
+      if (keyMaxReqHr.trim()) {
+        const parsedHr = Number.parseInt(keyMaxReqHr.trim(), 10);
+        if (Number.isFinite(parsedHr) && parsedHr > 0) {
+          payload.maxRequestsPerHour = parsedHr;
+        }
       }
       const res = await apiRequest<{ plaintextKey: string }>('/v1/cockpit/api-keys', {
         method: 'POST',
@@ -457,10 +635,43 @@ export default function SetupPage() {
       setKeyLabel('');
       setKeyWebhookUrl('');
       setKeyWebhookSecret('');
+      setKeyMaxSpendDollars('');
+      setKeyMaxReqHr('');
       toast.success('Minted agent API key', 'Copy it now - it will only be displayed once.');
       await load();
     } catch (err) {
       toast.error('Failed to mint API key', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveEditApiKey(e: FormEvent) {
+    e.preventDefault();
+    if (!editKey) return;
+    setBusy(true);
+    try {
+      const parsedHr = editKey.maxRequestsPerHour.trim()
+        ? Number.parseInt(editKey.maxRequestsPerHour.trim(), 10)
+        : null;
+      await apiRequest(`/v1/cockpit/api-keys/${editKey.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          label: editKey.label.trim(),
+          webhookUrl: editKey.webhookUrl.trim() || null,
+          ...(editKey.webhookSecret.trim() ? { webhookSecret: editKey.webhookSecret.trim() } : {}),
+          maxSpendCents: editKey.maxSpendDollars.trim()
+            ? dollarsInputToCents(editKey.maxSpendDollars)
+            : null,
+          maxRequestsPerHour:
+            parsedHr !== null && Number.isFinite(parsedHr) && parsedHr > 0 ? parsedHr : null,
+        }),
+      });
+      setEditKey(null);
+      toast.success('Agent API key updated.');
+      await load();
+    } catch (err) {
+      toast.error('Failed to update API key', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
     }
@@ -508,13 +719,13 @@ export default function SetupPage() {
   const snippets: Record<IdeSnippetTab, { title: string; hint: string; code: string }> = {
     claude: {
       title: 'Claude Code (~/.claude.json or project .mcp.json)',
-      hint: 'Or run: claude mcp add owner -- node /path/to/true-autonomy/packages/mcp-client/dist/index.js',
+      hint: 'Or run: claude mcp add owner -- npx -y true-autonomy-mcp (local clone: node packages/mcp-client/dist/index.js)',
       code: JSON.stringify(
         {
           mcpServers: {
             owner: {
-              command: 'node',
-              args: ['/path/to/true-autonomy/packages/mcp-client/dist/index.js'],
+              command: 'npx',
+              args: ['-y', 'true-autonomy-mcp'],
               env: {
                 TRUE_AUTONOMY_URL: apiBase,
                 TRUE_AUTONOMY_API_KEY: keyPlaceholder,
@@ -532,8 +743,8 @@ export default function SetupPage() {
       hint: 'Drops directly into your Codex CLI configuration file.',
       code: [
         '[mcp_servers.owner]',
-        'command = "node"',
-        'args = ["/path/to/true-autonomy/packages/mcp-client/dist/index.js"]',
+        'command = "npx"',
+        'args = ["-y", "true-autonomy-mcp"]',
         '',
         '[mcp_servers.owner.env]',
         `TRUE_AUTONOMY_URL = "${apiBase}"`,
@@ -548,8 +759,8 @@ export default function SetupPage() {
         {
           mcpServers: {
             owner: {
-              command: 'node',
-              args: ['/path/to/true-autonomy/packages/mcp-client/dist/index.js'],
+              command: 'npx',
+              args: ['-y', 'true-autonomy-mcp'],
               env: {
                 TRUE_AUTONOMY_URL: apiBase,
                 TRUE_AUTONOMY_API_KEY: keyPlaceholder,
@@ -564,13 +775,13 @@ export default function SetupPage() {
     },
     antigravity: {
       title: 'Google Antigravity (mcp_config.json)',
-      hint: 'Also test connectivity in terminal with: node dist/index.js --test',
+      hint: 'Test connectivity anytime in terminal with: npx -y true-autonomy-mcp --test',
       code: JSON.stringify(
         {
           mcpServers: {
             owner: {
-              command: 'node',
-              args: ['/path/to/true-autonomy/packages/mcp-client/dist/index.js'],
+              command: 'npx',
+              args: ['-y', 'true-autonomy-mcp'],
               env: {
                 TRUE_AUTONOMY_URL: apiBase,
                 TRUE_AUTONOMY_API_KEY: keyPlaceholder,
@@ -702,6 +913,30 @@ export default function SetupPage() {
                   />
                 </Field>
               ) : null}
+              <div className="grid grid-cols-2 gap-2.5">
+                <Field label="Max spend / req (USD)" hint="Optional cap per key">
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    className="tabular-nums"
+                    placeholder="No key cap"
+                    value={keyMaxSpendDollars}
+                    onChange={(e) => setKeyMaxSpendDollars(e.target.value)}
+                  />
+                </Field>
+                <Field label="Max requests / hour" hint="Optional rate limit">
+                  <Input
+                    type="number"
+                    step="1"
+                    min="1"
+                    className="tabular-nums"
+                    placeholder="Unlimited"
+                    value={keyMaxReqHr}
+                    onChange={(e) => setKeyMaxReqHr(e.target.value)}
+                  />
+                </Field>
+              </div>
               <Button type="submit" variant="primary" size="sm" className="self-start" disabled={busy}>
                 <Plus className="h-3.5 w-3.5" />
                 Mint API key
@@ -732,56 +967,107 @@ export default function SetupPage() {
               {(data?.apiKeys.length ?? 0) === 0 ? (
                 <div className="text-xs text-[var(--tx3)]">No active agent keys yet.</div>
               ) : (
-                data?.apiKeys.map((k) => (
-                  <div
-                    key={k.id}
-                    className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-[var(--tx)] flex items-center gap-1.5">
-                        <span>{k.label}</span>
-                        <span className="font-mono text-[11px] text-[var(--tx3)]">
-                          {k.keyPrefix}...
-                        </span>
+                data?.apiKeys.map((k) => {
+                  const st = agentStats[k.id];
+                  return (
+                    <div
+                      key={k.id}
+                      className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs flex flex-col gap-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--tx)] flex items-center gap-1.5">
+                            <span>{k.label}</span>
+                            <span className="font-mono text-[11px] text-[var(--tx3)]">
+                              {k.keyPrefix}...
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[var(--tx3)] mt-0.5 tabular-nums">
+                            {k.lastUsedAt
+                              ? `Last used ${formatRelativeTime(k.lastUsedAt, nowMs)}`
+                              : 'Never used yet'}
+                            {k.webhookUrl ? ` | Webhook configured` : ''}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {k.webhookUrl ? (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={busy}
+                              onClick={() => void testApiKeyWebhook(k.id)}
+                            >
+                              <Webhook className="h-3.5 w-3.5" />
+                              Test
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`Edit ${k.label}`}
+                            disabled={busy}
+                            onClick={() =>
+                              setEditKey({
+                                id: k.id,
+                                label: k.label,
+                                webhookUrl: k.webhookUrl ?? '',
+                                webhookSecret: '',
+                                maxSpendDollars:
+                                  k.maxSpendCents !== null && k.maxSpendCents !== undefined
+                                    ? centsToDollarsInput(k.maxSpendCents)
+                                    : '',
+                                maxRequestsPerHour:
+                                  k.maxRequestsPerHour !== null &&
+                                  k.maxRequestsPerHour !== undefined
+                                    ? String(k.maxRequestsPerHour)
+                                    : '',
+                              })
+                            }
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`Revoke ${k.label}`}
+                            disabled={busy}
+                            onClick={() =>
+                              setPendingDelete({
+                                path: `/v1/cockpit/api-keys/${k.id}`,
+                                title: `Revoke API key "${k.label}"?`,
+                                description:
+                                  'Agents using this key will immediately receive HTTP 401.',
+                                successText: `Revoked API key ${k.label}.`,
+                              })
+                            }
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[var(--tx3)] mt-0.5 tabular-nums">
-                        {k.lastUsedAt
-                          ? `Last used ${formatRelativeTime(k.lastUsedAt, nowMs)}`
-                          : 'Never used yet'}
-                        {k.webhookUrl ? ` | Webhook configured` : ''}
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                        <Badge tone="neutral">{st?.totalRequests ?? 0} req</Badge>
+                        {(st?.hqAutoResolved ?? 0) > 0 ? (
+                          <Badge tone="good">{st?.hqAutoResolved} auto</Badge>
+                        ) : null}
+                        {(st?.refusals ?? 0) > 0 ? (
+                          <Badge tone="warn">{st?.refusals} refusals</Badge>
+                        ) : null}
+                        {(st?.spent24hCents ?? 0) > 0 ? (
+                          <Badge tone="neutral">
+                            24h: {formatCentsUsd(st?.spent24hCents ?? 0)}
+                          </Badge>
+                        ) : null}
+                        {k.maxSpendCents !== null && k.maxSpendCents !== undefined ? (
+                          <Badge tone="accent">Cap: {formatCentsUsd(k.maxSpendCents)}</Badge>
+                        ) : null}
+                        {k.maxRequestsPerHour !== null && k.maxRequestsPerHour !== undefined ? (
+                          <Badge tone="accent">{k.maxRequestsPerHour}/hr</Badge>
+                        ) : null}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1">
-                      {k.webhookUrl ? (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={busy}
-                          onClick={() => void testApiKeyWebhook(k.id)}
-                        >
-                          <Webhook className="h-3.5 w-3.5" />
-                          Test
-                        </Button>
-                      ) : null}
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`Revoke ${k.label}`}
-                        disabled={busy}
-                        onClick={() =>
-                          setPendingDelete({
-                            path: `/v1/cockpit/api-keys/${k.id}`,
-                            title: `Revoke API key "${k.label}"?`,
-                            description: 'Agents using this key will immediately receive HTTP 401.',
-                            successText: `Revoked API key ${k.label}.`,
-                          })
-                        }
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </Panel>
@@ -1017,11 +1303,97 @@ export default function SetupPage() {
             <Panel className="p-5 flex flex-col gap-3">
               <div>
                 <h2 className="text-sm font-semibold flex items-center gap-2">
-                  <Mail className="h-4 w-4 text-[var(--ac)]" />
-                  Resend email (specialist magic links)
+                  <MessageSquare className="h-4 w-4 text-[var(--ac)]" />
+                  Slack (Block Kit buttons or Webhook)
                 </h2>
                 <p className="text-xs text-[var(--tx2)] mt-0.5">
-                  Delivers single-use zero-login Portal handoff links to external specialists.
+                  Use Bot Token + Channel ID + Signing Secret for interactive Approve/Terminate
+                  buttons, or paste an Incoming Webhook URL.
+                </p>
+              </div>
+              <form onSubmit={addSlack} className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <Input
+                  type="password"
+                  placeholder="Bot Token (xoxb-...)"
+                  value={slackBotToken}
+                  onChange={(e) => setSlackBotToken(e.target.value)}
+                />
+                <Input
+                  placeholder="Channel ID (C0123...)"
+                  value={slackChannelId}
+                  onChange={(e) => setSlackChannelId(e.target.value)}
+                />
+                <Input
+                  type="password"
+                  placeholder="Signing Secret (for button callbacks)"
+                  value={slackSigningSecret}
+                  onChange={(e) => setSlackSigningSecret(e.target.value)}
+                />
+                <Input
+                  type="url"
+                  placeholder="Or Incoming Webhook URL"
+                  value={slackWebhookUrl}
+                  onChange={(e) => setSlackWebhookUrl(e.target.value)}
+                />
+                <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
+                  <Button type="submit" size="sm" variant="primary" disabled={busy}>
+                    Save Slack channel
+                  </Button>
+                  {data?.tenant.slug ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        void copyText(
+                          `${apiBase.replace(/\/$/, '')}/v1/webhooks/slack/${data.tenant.slug}`,
+                          'Slack Interactivity URL',
+                        )
+                      }
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copy callback URL
+                    </Button>
+                  ) : null}
+                </div>
+              </form>
+            </Panel>
+
+            <Panel className="p-5 flex flex-col gap-3">
+              <div>
+                <h2 className="text-sm font-semibold flex items-center gap-2">
+                  <MessageSquare className="h-4 w-4 text-[var(--ac)]" />
+                  Discord rich embed alerts
+                </h2>
+                <p className="text-xs text-[var(--tx2)] mt-0.5">
+                  Posts escalation cards with urgency, spend, and direct Cockpit deep-links to any
+                  Discord channel.
+                </p>
+              </div>
+              <form onSubmit={addDiscord} className="flex flex-col gap-2.5">
+                <Input
+                  required
+                  type="url"
+                  placeholder="https://discord.com/api/webhooks/..."
+                  value={discordWebhookUrl}
+                  onChange={(e) => setDiscordWebhookUrl(e.target.value)}
+                />
+                <div>
+                  <Button type="submit" size="sm" variant="primary" disabled={busy}>
+                    Save Discord webhook
+                  </Button>
+                </div>
+              </form>
+            </Panel>
+
+            <Panel className="p-5 flex flex-col gap-3">
+              <div>
+                <h2 className="text-sm font-semibold flex items-center gap-2">
+                  <Mail className="h-4 w-4 text-[var(--ac)]" />
+                  Resend email (specialist & invite links)
+                </h2>
+                <p className="text-xs text-[var(--tx2)] mt-0.5">
+                  Delivers single-use Portal links, password resets, and operator invitations.
                 </p>
               </div>
               <form onSubmit={addResend} className="flex flex-col gap-2.5">
@@ -1084,30 +1456,48 @@ export default function SetupPage() {
 
           <Panel className="p-5">
             <h3 className="text-xs font-semibold mb-3">Connected channels</h3>
-            <div className="flex flex-wrap gap-2">
+            <div className="space-y-2">
               {(data?.channels.length ?? 0) === 0 ? (
                 <span className="text-xs text-[var(--tx3)]">No alert channels connected yet.</span>
               ) : (
                 data?.channels.map((ch) => (
-                  <Badge key={ch.id} tone="accent">
-                    {ch.kind}: {ch.label}
-                    <button
-                      type="button"
-                      aria-label={`Delete ${ch.label}`}
-                      disabled={busy}
-                      onClick={() =>
-                        setPendingDelete({
-                          path: `/v1/cockpit/channels/${ch.id}`,
-                          title: `Remove channel "${ch.label}"?`,
-                          description: 'Alerts will no longer be delivered to this channel.',
-                          successText: `Removed channel ${ch.label}.`,
-                        })
-                      }
-                      className="ml-1 hover:text-[var(--bad)] cursor-pointer"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </Badge>
+                  <div
+                    key={ch.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--ln)] bg-[var(--bg)] px-3 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Badge tone="accent">{ch.kind}</Badge>
+                      <span className="font-medium text-[var(--tx)] truncate">{ch.label}</span>
+                      <span className="text-[11px] text-[var(--tx3)]">({ch.routingRole})</span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void testChannelById(ch.id, ch.label)}
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                        Test
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Delete ${ch.label}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setPendingDelete({
+                            path: `/v1/cockpit/channels/${ch.id}`,
+                            title: `Remove channel "${ch.label}"?`,
+                            description: 'Alerts will no longer be delivered to this channel.',
+                            successText: `Removed channel ${ch.label}.`,
+                          })
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
                 ))
               )}
             </div>
@@ -1202,6 +1592,29 @@ export default function SetupPage() {
                       <Button
                         size="sm"
                         variant="ghost"
+                        aria-label={`Edit ${s.displayName}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setEditSpec({
+                            id: s.id,
+                            displayName: s.displayName,
+                            email: s.email,
+                            telegramChatId: s.telegramChatId ?? '',
+                            trustTier: s.trustTier as
+                              | 'external_pro'
+                              | 'vetted_contractor'
+                              | 'core_ops',
+                            maxSpendDollars: centsToDollarsInput(s.maxSpendCents),
+                            skills: s.skills.join(', '),
+                            slaMinutes: String(s.slaMinutes ?? 30),
+                          })
+                        }
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
                         aria-label={`Remove ${s.displayName}`}
                         disabled={busy}
                         onClick={() =>
@@ -1234,7 +1647,7 @@ export default function SetupPage() {
               </p>
             </div>
 
-            <form onSubmit={addMember} className="grid grid-cols-2 gap-2.5">
+            <form onSubmit={inviteMember} className="grid grid-cols-2 gap-2.5">
               <Input
                 required
                 placeholder="Operator name"
@@ -1248,26 +1661,44 @@ export default function SetupPage() {
                 value={memberEmail}
                 onChange={(e) => setMemberEmail(e.target.value)}
               />
-              <Input
-                required
-                type="password"
-                minLength={8}
-                placeholder="Initial password (8+ chars)"
-                value={memberPassword}
-                onChange={(e) => setMemberPassword(e.target.value)}
-              />
               <Select
                 value={memberRole}
                 onChange={(e) => setMemberRole(e.target.value as 'core_ops' | 'owner')}
+                className="col-span-2"
               >
                 <option value="core_ops">Core ops (monitor & arm stop)</option>
                 <option value="owner">Owner (full policy authority)</option>
               </Select>
               <Button type="submit" size="sm" variant="primary" className="col-span-2" disabled={busy}>
-                <Plus className="h-3.5 w-3.5" />
-                Add cockpit operator
+                <Link2 className="h-3.5 w-3.5" />
+                Generate magic invite link
               </Button>
             </form>
+
+            {lastInvite ? (
+              <div className="rounded-md border border-[var(--ac)] bg-[var(--bg)] p-3 text-xs flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[var(--tx)]">
+                    Invite link for {lastInvite.email}
+                  </span>
+                  <Badge tone={lastInvite.emailed ? 'good' : 'neutral'}>
+                    {lastInvite.emailed ? 'Emailed via Resend' : 'Share manually'}
+                  </Badge>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] break-all text-[var(--tx2)]">
+                    {lastInvite.url}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void copyText(lastInvite.url, 'operator invite link')}
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            ) : null}
 
             <div className="space-y-2 pt-2 border-t border-[var(--ln)]">
               {members.map((m) => (
@@ -1358,6 +1789,168 @@ export default function SetupPage() {
           </div>
         </Panel>
       ) : null}
+
+      {/* Edit API Key & Quotas Modal */}
+      <Modal
+        open={Boolean(editKey)}
+        onClose={() => setEditKey(null)}
+        title="Edit agent API key & quotas"
+        subtitle="Leave quota fields empty for workspace-default limits."
+        maxWidth="max-w-md"
+      >
+        {editKey ? (
+          <form onSubmit={saveEditApiKey} className="flex flex-col gap-3">
+            <Field label="Agent label">
+              <Input
+                required
+                value={editKey.label}
+                onChange={(e) => setEditKey({ ...editKey, label: e.target.value })}
+              />
+            </Field>
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Max spend / req (USD)">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="tabular-nums"
+                  placeholder="Unlimited"
+                  value={editKey.maxSpendDollars}
+                  onChange={(e) => setEditKey({ ...editKey, maxSpendDollars: e.target.value })}
+                />
+              </Field>
+              <Field label="Max requests / hour">
+                <Input
+                  type="number"
+                  step="1"
+                  min="1"
+                  className="tabular-nums"
+                  placeholder="Unlimited"
+                  value={editKey.maxRequestsPerHour}
+                  onChange={(e) => setEditKey({ ...editKey, maxRequestsPerHour: e.target.value })}
+                />
+              </Field>
+            </div>
+            <Field label="Callback webhook URL (optional)">
+              <Input
+                type="url"
+                placeholder="https://worker.example.com/callbacks"
+                value={editKey.webhookUrl}
+                onChange={(e) => setEditKey({ ...editKey, webhookUrl: e.target.value })}
+              />
+            </Field>
+            <Field label="Rotate webhook HMAC secret (optional)">
+              <Input
+                type="password"
+                minLength={16}
+                placeholder="Leave blank to keep existing"
+                value={editKey.webhookSecret}
+                onChange={(e) => setEditKey({ ...editKey, webhookSecret: e.target.value })}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setEditKey(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                Save key settings
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
+
+      {/* Edit Specialist Modal */}
+      <Modal
+        open={Boolean(editSpec)}
+        onClose={() => setEditSpec(null)}
+        title="Edit specialist profile"
+        maxWidth="max-w-md"
+      >
+        {editSpec ? (
+          <form onSubmit={saveEditSpecialist} className="flex flex-col gap-3">
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Display name">
+                <Input
+                  required
+                  value={editSpec.displayName}
+                  onChange={(e) => setEditSpec({ ...editSpec, displayName: e.target.value })}
+                />
+              </Field>
+              <Field label="Email">
+                <Input
+                  required
+                  type="email"
+                  value={editSpec.email}
+                  onChange={(e) => setEditSpec({ ...editSpec, email: e.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Trust tier">
+                <Select
+                  value={editSpec.trustTier}
+                  onChange={(e) =>
+                    setEditSpec({
+                      ...editSpec,
+                      trustTier: e.target.value as
+                        | 'external_pro'
+                        | 'vetted_contractor'
+                        | 'core_ops',
+                    })
+                  }
+                >
+                  <option value="external_pro">External pro</option>
+                  <option value="vetted_contractor">Vetted VA / contractor</option>
+                  <option value="core_ops">Core ops</option>
+                </Select>
+              </Field>
+              <Field label="Max spend (USD)">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="tabular-nums"
+                  value={editSpec.maxSpendDollars}
+                  onChange={(e) => setEditSpec({ ...editSpec, maxSpendDollars: e.target.value })}
+                />
+              </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Telegram chat ID">
+                <Input
+                  value={editSpec.telegramChatId}
+                  onChange={(e) => setEditSpec({ ...editSpec, telegramChatId: e.target.value })}
+                />
+              </Field>
+              <Field label="SLA (minutes)">
+                <Input
+                  type="number"
+                  min="5"
+                  max="1440"
+                  className="tabular-nums"
+                  value={editSpec.slaMinutes}
+                  onChange={(e) => setEditSpec({ ...editSpec, slaMinutes: e.target.value })}
+                />
+              </Field>
+            </div>
+            <Field label="Skills (comma separated)">
+              <Input
+                value={editSpec.skills}
+                onChange={(e) => setEditSpec({ ...editSpec, skills: e.target.value })}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setEditSpec(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                Save specialist
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
 
       <ConfirmDialog
         open={Boolean(pendingDelete)}

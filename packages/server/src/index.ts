@@ -121,6 +121,36 @@ async function main() {
     allowLocalVaultBridge,
   });
 
+  // Multi-replica SSE pub/sub bridge over PostgreSQL LISTEN/NOTIFY (zero extra infra)
+  const instanceId = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  let pgListenHandle: { unlisten: () => Promise<void> } | null = null;
+  try {
+    pgListenHandle = await sqlClient.listen('ta_tenant_events', (rawPayload) => {
+      try {
+        const msg = JSON.parse(rawPayload) as {
+          source?: string;
+          tenantId?: string;
+          event?: Record<string, unknown>;
+        };
+        if (msg.source === instanceId || !msg.tenantId || !msg.event) return;
+        runtime.coordinator.receiveExternalTenantEvent(msg.tenantId, msg.event);
+      } catch {
+        // Ignore malformed notify payloads
+      }
+    });
+    runtime.coordinator.attachExternalEventPublisher((tenantId, event) => {
+      const encoded = JSON.stringify({ source: instanceId, tenantId, event });
+      if (encoded.length <= 7500) {
+        void sqlClient.notify('ta_tenant_events', encoded).catch(() => undefined);
+      }
+    });
+  } catch (err) {
+    console.warn(
+      '[true-autonomy] PostgreSQL LISTEN/NOTIFY unavailable; using single-instance SSE:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
   await scheduler.start({
     onExpire: async ({ tenantId, escalationId }) => {
       const res = await runtime.engine.expireEscalation(tenantId, escalationId);
@@ -189,6 +219,9 @@ async function main() {
 
   const shutdown = async () => {
     console.log('[true-autonomy] Shutting down...');
+    if (pgListenHandle) {
+      await pgListenHandle.unlisten().catch(() => undefined);
+    }
     await scheduler.stop();
     httpServer.close();
     await sqlClient.end();

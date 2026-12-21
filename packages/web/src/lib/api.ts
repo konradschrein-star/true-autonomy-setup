@@ -2,11 +2,10 @@ export function resolveApiBase(): string {
   if (typeof window !== 'undefined') {
     const envUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
     if (envUrl) return envUrl;
-    // Same-origin behind nginx reverse proxy in production (e.g. https://autonomy.example.com)
-    if (window.location.port !== '7941' && window.location.port !== '3000') {
-      return window.location.origin;
+    if (window.location.port === '7941' || window.location.port === '3000') {
+      return `${window.location.protocol}//${window.location.hostname}:7940`;
     }
-    return 'http://localhost:7940';
+    return window.location.origin;
   }
   return process.env.API_INTERNAL_URL || process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:7940';
 }
@@ -16,14 +15,19 @@ export const API_BASE =
 
 const TOKEN_STORAGE_KEY = 'ta_cockpit_token';
 
+/**
+ * Legacy token helpers kept only for backward compatibility with cross-origin local dev
+ * where browsers may block third-party cookies. Production uses HttpOnly `ta_session` cookies.
+ */
 export function getStoredToken(): string | null {
   if (typeof window === 'undefined') return null;
   return window.localStorage.getItem(TOKEN_STORAGE_KEY);
 }
 
-export function setStoredToken(token: string): void {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+export function setStoredToken(_token: string): void {
+  // Primary session transport is now HttpOnly `ta_session` cookie set by the server.
+  // Clear any legacy localStorage token to eliminate XSS token exposure.
+  clearStoredToken();
 }
 
 export function clearStoredToken(): void {
@@ -79,9 +83,9 @@ export async function apiRequest<T>(
   };
 
   if (auth) {
-    const token = getStoredToken();
-    if (token) {
-      reqHeaders.Authorization = `Bearer ${token}`;
+    const legacyToken = getStoredToken();
+    if (legacyToken) {
+      reqHeaders.Authorization = `Bearer ${legacyToken}`;
     }
   }
 
@@ -89,6 +93,7 @@ export async function apiRequest<T>(
   try {
     res = await fetch(`${resolveApiBase().replace(/\/$/, '')}${path}`, {
       ...rest,
+      credentials: 'include',
       headers: reqHeaders,
     });
   } catch (err) {

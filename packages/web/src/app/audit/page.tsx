@@ -101,14 +101,15 @@ export default function AuditPage() {
     }
   }
 
-  async function exportAudit(format: 'csv' | 'json') {
+  const exportAudit = async (format: 'csv' | 'json') => {
     setBusy(true);
     try {
-      const token = getStoredToken();
+      const legacyToken = getStoredToken();
       const res = await fetch(
         `${resolveApiBase().replace(/\/$/, '')}/v1/cockpit/audit/export?format=${format}`,
         {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          credentials: 'include',
+          headers: legacyToken ? { Authorization: `Bearer ${legacyToken}` } : {},
         },
       );
       if (!res.ok) {

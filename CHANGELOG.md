@@ -2,6 +2,20 @@
 
 All notable changes to **True Autonomy** are documented in this file.
 
+## [0.5.0] - Commercial Security, Native Slack & Discord, Inline Editing, Policy Sandbox, & Automated Releases
+
+### Added
+- **HttpOnly Cookie Session Auth + Global Revocation**: Cockpit authentication now uses `HttpOnly; SameSite=Lax` cookies (`ta_session`, `Secure` on HTTPS) with zero `?token=` query leaks on live SSE streams (`EventSource({ withCredentials: true })`). Added `POST /v1/auth/logout`, `POST /v1/auth/logout-all` (`session_version` revocation), and `DELETE /v1/cockpit/workspace` (Owner-only GDPR teardown with slug + password confirmation).
+- **Owner & Operator TOTP 2FA**: Full RFC 6238 authenticator-app 2FA flow (`POST /v1/auth/2fa/setup`, `/enable`, `/disable`, `/verify`) integrated into the Account & Security modal and Login screen.
+- **Self-Service Password Reset & Operator Magic Invite Links**: Added `/reset-password`, `POST /v1/auth/forgot-password`, `POST /v1/auth/reset-password`, and `POST /v1/cockpit/members/invite` so core ops teammates join via 48-hour single-use links without sharing plaintext passwords.
+- **Native Slack & Discord Channels + Universal Channel Tester**: Added native Slack Block Kit dispatch + HMAC-verified interactive button callbacks (`POST /v1/webhooks/slack/:tenantSlug`), Discord rich embed webhooks, and `POST /v1/cockpit/channels/:id/test` for every configured channel.
+- **Full Inline Editing (`PATCH`)**: Added in-place editing modals and `PATCH` endpoints for Built-in Vault items, Custom Policy Rules (plus pause/resume toggle), Standing SOPs, Tier 2 Specialists, and Agent API keys.
+- **Interactive Policy Gate Dry-Run Sandbox**: Added `POST /v1/cockpit/policy/simulate` and a live Policy Sandbox inside `/policies` to test hypothetical spend, domains, login providers, and irreversibility flags against live rules with zero DB writes.
+- **Per-Agent Fleet Analytics & Quotas**: Added `GET /v1/cockpit/agent-stats` and optional per-API-key `maxSpendCents` (HTTP 403) + `maxRequestsPerHour` (HTTP 429) enforcement on `/v1/owner/requests` and `/mcp`.
+- **Multi-Replica SSE Pub/Sub Bridge**: Bridges live Cockpit SSE events across horizontally scaled API replicas via PostgreSQL `LISTEN/NOTIFY` (`ta_tenant_events`).
+- **Reference Self-Hosted HQ Runner (`examples/hq-runner/`) & Automated Releases (`.github/workflows/release.yml`)**: Zero-dependency TypeScript external runner example plus tag-triggered multi-arch GHCR Docker builds, npm publishing for `true-autonomy-mcp`, and GitHub Releases.
+- **Real-Browser Playwright E2E Suite**: Automated headless Chromium end-to-end verification across signup, Quick Setup Wizard, Just Act verification, Inbox, Policy Sandbox, Setup, and Audit Log in CI.
+
 ## [0.4.0] - Zero-Friction Guided Setup, Team Profiles, & One-Click "Just Act" Autonomy
 
 ### Added

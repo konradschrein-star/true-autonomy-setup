@@ -73,6 +73,14 @@ export function decryptTenantSecret(
   return decryptWithKey(ciphertext, dek);
 }
 
+export function encryptWithMasterKey(plaintext: string, masterKekHex: string): string {
+  return encryptWithKey(plaintext, parseHexKey(masterKekHex));
+}
+
+export function decryptWithMasterKey(ciphertext: string, masterKekHex: string): string {
+  return decryptWithKey(ciphertext, parseHexKey(masterKekHex));
+}
+
 export function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -212,6 +220,53 @@ export function generateTotpCode(
     secondsRemaining,
     validUntil: new Date(nextBoundarySec * 1000).toISOString(),
   };
+}
+
+export function generateTotpSecretBase32(byteLength = 20): string {
+  const buf = randomBytes(byteLength);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31]!;
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31]!;
+  }
+  return out;
+}
+
+export function verifyTotpCode(
+  rawSeedOrUri: string,
+  suppliedCode: string,
+  nowMs = Date.now(),
+  windowSteps = 1,
+): boolean {
+  const clean = suppliedCode.replace(/[\s-]/g, '');
+  if (!/^\d{6,8}$/.test(clean)) return false;
+  for (let delta = -windowSteps; delta <= windowSteps; delta++) {
+    try {
+      const candidate = generateTotpCode(rawSeedOrUri, nowMs + delta * 30_000);
+      if (timingSafeEqualStr(candidate.code, clean)) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function buildOtpAuthUri(issuer: string, accountEmail: string, base32Secret: string): string {
+  const cleanIssuer = issuer.trim() || 'True Autonomy';
+  const label = encodeURIComponent(`${cleanIssuer}:${accountEmail.trim().toLowerCase()}`);
+  const iss = encodeURIComponent(cleanIssuer);
+  return `otpauth://totp/${label}?secret=${encodeURIComponent(base32Secret)}&issuer=${iss}&algorithm=SHA1&digits=6&period=30`;
 }
 
 // =============================================================================

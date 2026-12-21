@@ -8,9 +8,11 @@ import {
   Check,
   ChevronDown,
   Command,
+  Copy,
   Inbox,
   KeyRound,
   LayoutDashboard,
+  Lock,
   LogOut,
   Menu,
   Moon,
@@ -24,6 +26,7 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Trash2,
   User,
   X,
   Zap,
@@ -43,9 +46,7 @@ import {
   ApiError,
   apiRequest,
   clearStoredToken,
-  getStoredToken,
   resolveApiBase,
-  setStoredToken,
 } from '@/lib/api';
 import { formatAutonomyPresetLabel, initialsFromName } from '@/lib/format';
 import { useToast } from './toast';
@@ -99,6 +100,7 @@ interface AuthMeResponse {
     id: string;
     email: string;
     displayName: string;
+    totpEnabled?: boolean;
   };
   tenant: TenantHeaderInfo;
   workspaces: WorkspaceSummary[];
@@ -158,6 +160,15 @@ export function CockpitShell({
   const [newPassword, setNewPassword] = useState('');
   const [busyAccount, setBusyAccount] = useState(false);
 
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauthUri: string } | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [disable2faPassword, setDisable2faPassword] = useState('');
+  const [disable2faCode, setDisable2faCode] = useState('');
+
+  const [deleteWsConfirmSlug, setDeleteWsConfirmSlug] = useState('');
+  const [deleteWsPassword, setDeleteWsPassword] = useState('');
+  const [showDeleteWs, setShowDeleteWs] = useState(false);
+
   const [createWsOpen, setCreateWsOpen] = useState(false);
   const [newWsName, setNewWsName] = useState('');
   const [newWsOwnerName, setNewWsOwnerName] = useState('Owner');
@@ -193,10 +204,6 @@ export function CockpitShell({
   }, []);
 
   const loadMe = useCallback(async () => {
-    if (!getStoredToken()) {
-      router.replace('/');
-      return;
-    }
     try {
       const data = await apiRequest<AuthMeResponse>('/v1/auth/me');
       setMe(data);
@@ -218,13 +225,12 @@ export function CockpitShell({
     return () => clearInterval(timer);
   }, [loadMe, pathname]);
 
-  // Real-time Server-Sent Events subscription
+  // Real-time Server-Sent Events subscription via HttpOnly session cookie (zero URL token leaks)
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token || typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    if (!me?.tenant.id || typeof window === 'undefined' || typeof EventSource === 'undefined') return;
 
-    const url = `${resolveApiBase().replace(/\/$/, '')}/v1/cockpit/events?token=${encodeURIComponent(token)}`;
-    const es = new EventSource(url);
+    const url = `${resolveApiBase().replace(/\/$/, '')}/v1/cockpit/events`;
+    const es = new EventSource(url, { withCredentials: true });
 
     const handleEvent = (raw: MessageEvent) => {
       try {
@@ -346,14 +352,10 @@ export function CockpitShell({
     setWsMenuOpen(false);
     if (tenantId === tenant?.id) return;
     try {
-      const res = await apiRequest<{ token: string; tenant: { name: string } }>(
-        '/v1/auth/switch-workspace',
-        {
-          method: 'POST',
-          body: JSON.stringify({ tenantId }),
-        },
-      );
-      setStoredToken(res.token);
+      const res = await apiRequest<{ tenant: { name: string } }>('/v1/auth/switch-workspace', {
+        method: 'POST',
+        body: JSON.stringify({ tenantId }),
+      });
       toast.success(`Switched workspace to ${res.tenant.name}`);
       await loadMe();
       router.refresh();
@@ -367,17 +369,13 @@ export function CockpitShell({
     e.preventDefault();
     setBusyWs(true);
     try {
-      const res = await apiRequest<{ token: string; tenant: { name: string } }>(
-        '/v1/auth/workspaces',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            workspaceName: newWsName,
-            ownerDisplayName: newWsOwnerName || 'Owner',
-          }),
-        },
-      );
-      setStoredToken(res.token);
+      const res = await apiRequest<{ tenant: { name: string } }>('/v1/auth/workspaces', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspaceName: newWsName,
+          ownerDisplayName: newWsOwnerName || 'Owner',
+        }),
+      });
       setCreateWsOpen(false);
       setNewWsName('');
       toast.success(`Created workspace ${res.tenant.name}`);
@@ -424,7 +422,101 @@ export function CockpitShell({
     }
   }
 
-  function signOut() {
+  async function handleStart2faSetup() {
+    setBusyAccount(true);
+    try {
+      const res = await apiRequest<{ secret: string; otpauthUri: string }>('/v1/auth/2fa/setup', {
+        method: 'POST',
+      });
+      setTotpSetup(res);
+      setTotpCode('');
+      toast.info('Add this key to your authenticator app, then confirm with a 6-digit code.');
+    } catch (err) {
+      toast.error('Failed to start 2FA setup', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAccount(false);
+    }
+  }
+
+  async function handleEnable2fa(e: FormEvent) {
+    e.preventDefault();
+    setBusyAccount(true);
+    try {
+      await apiRequest('/v1/auth/2fa/enable', {
+        method: 'POST',
+        body: JSON.stringify({ code: totpCode.trim() }),
+      });
+      setTotpSetup(null);
+      setTotpCode('');
+      await loadMe();
+      toast.success('Two-factor authentication enabled');
+    } catch (err) {
+      toast.error('Failed to verify 2FA code', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAccount(false);
+    }
+  }
+
+  async function handleDisable2fa(e: FormEvent) {
+    e.preventDefault();
+    setBusyAccount(true);
+    try {
+      await apiRequest('/v1/auth/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword: disable2faPassword,
+          code: disable2faCode.trim(),
+        }),
+      });
+      setDisable2faPassword('');
+      setDisable2faCode('');
+      await loadMe();
+      toast.success('Two-factor authentication disabled');
+    } catch (err) {
+      toast.error('Failed to disable 2FA', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAccount(false);
+    }
+  }
+
+  async function handleLogoutAllDevices() {
+    setBusyAccount(true);
+    try {
+      await apiRequest('/v1/auth/logout-all', { method: 'POST' });
+      clearStoredToken();
+      toast.success('All active sessions revoked');
+      router.replace('/');
+    } catch (err) {
+      toast.error('Failed to revoke sessions', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAccount(false);
+    }
+  }
+
+  async function handleDeleteWorkspace(e: FormEvent) {
+    e.preventDefault();
+    setBusyAccount(true);
+    try {
+      await apiRequest('/v1/cockpit/workspace', {
+        method: 'DELETE',
+        body: JSON.stringify({
+          confirmSlug: deleteWsConfirmSlug.trim(),
+          password: deleteWsPassword,
+        }),
+      });
+      clearStoredToken();
+      setAccountModalOpen(false);
+      toast.success('Workspace permanently deleted');
+      window.location.href = '/';
+    } catch (err) {
+      toast.error('Workspace deletion failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAccount(false);
+    }
+  }
+
+  async function signOut() {
+    await apiRequest('/v1/auth/logout', { method: 'POST' }).catch(() => null);
     clearStoredToken();
     router.replace('/');
   }
@@ -749,7 +841,7 @@ export function CockpitShell({
             <Button
               variant="ghost"
               size="sm"
-              onClick={signOut}
+              onClick={() => void signOut()}
               aria-label="Sign out"
               className="px-2"
             >
@@ -980,15 +1072,19 @@ export function CockpitShell({
         </Field>
       </ConfirmDialog>
 
-      {/* Account & Password Modal */}
+      {/* Account & Security Modal */}
       <Modal
         open={accountModalOpen}
-        onClose={() => setAccountModalOpen(false)}
+        onClose={() => {
+          setAccountModalOpen(false);
+          setTotpSetup(null);
+          setShowDeleteWs(false);
+        }}
         title="Account & security"
         subtitle={me ? `${me.user.email} (${isOwner ? 'Owner' : 'Core ops'})` : undefined}
-        maxWidth="max-w-md"
+        maxWidth="max-w-lg"
       >
-        <div className="flex flex-col gap-5">
+        <div className="flex flex-col gap-5 max-h-[75vh] overflow-y-auto pr-1">
           <form onSubmit={handleUpdateProfile} className="flex flex-col gap-3">
             <Field label="Display name">
               <Input
@@ -1035,6 +1131,193 @@ export function CockpitShell({
               </Button>
             </div>
           </form>
+
+          {/* Two-Factor Authentication (TOTP) */}
+          <div className="flex flex-col gap-3 pt-4 border-t border-[var(--ln)]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Lock className="h-3.5 w-3.5 text-[var(--ac)]" />
+                Two-factor authentication (TOTP)
+              </div>
+              <Badge tone={me?.user.totpEnabled ? 'good' : 'neutral'}>
+                {me?.user.totpEnabled ? 'Enabled' : 'Disabled'}
+              </Badge>
+            </div>
+
+            {me?.user.totpEnabled ? (
+              <form onSubmit={handleDisable2fa} className="flex flex-col gap-2.5">
+                <p className="text-[11px] text-[var(--tx3)]">
+                  Your account requires a 6-digit authenticator code on sign-in. Enter your password
+                  and a fresh code to disable 2FA.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <Input
+                    type="password"
+                    required
+                    placeholder="Current password"
+                    value={disable2faPassword}
+                    onChange={(e) => setDisable2faPassword(e.target.value)}
+                  />
+                  <Input
+                    required
+                    inputMode="numeric"
+                    maxLength={8}
+                    placeholder="6-digit code"
+                    className="font-mono tabular-nums"
+                    value={disable2faCode}
+                    onChange={(e) => setDisable2faCode(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <Button type="submit" variant="danger" size="sm" disabled={busyAccount}>
+                    Disable 2FA
+                  </Button>
+                </div>
+              </form>
+            ) : totpSetup ? (
+              <form onSubmit={handleEnable2fa} className="flex flex-col gap-2.5">
+                <div className="rounded-md border border-[var(--ln2)] bg-[var(--bg)] p-3 text-xs flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--tx2)]">
+                      Setup key (Bitwarden, 1Password, Authy, Google Authenticator)
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(totpSetup.secret)
+                          .then(() => toast.success('Copied TOTP secret'));
+                      }}
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copy key
+                    </Button>
+                  </div>
+                  <div className="font-mono text-xs tracking-wider text-[var(--tx)] break-all">
+                    {totpSetup.secret}
+                  </div>
+                  <div className="text-[10px] font-mono text-[var(--tx3)] break-all">
+                    {totpSetup.otpauthUri}
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <Input
+                    required
+                    inputMode="numeric"
+                    maxLength={8}
+                    placeholder="Enter 6-digit code to verify"
+                    className="font-mono tabular-nums"
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value)}
+                  />
+                  <Button type="submit" variant="primary" size="sm" disabled={busyAccount}>
+                    Enable 2FA
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <div className="flex flex-col gap-2">
+                <p className="text-[11px] text-[var(--tx3)]">
+                  Protect policy edits, vault access, and emergency controls with an authenticator
+                  app.
+                </p>
+                <div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busyAccount}
+                    onClick={() => void handleStart2faSetup()}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Set up authenticator app
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Active Sessions */}
+          <div className="flex items-center justify-between gap-3 pt-4 border-t border-[var(--ln)]">
+            <div>
+              <div className="text-xs font-semibold">Active browser sessions</div>
+              <div className="text-[11px] text-[var(--tx3)]">
+                Immediately invalidate every signed-in browser and API token for your user.
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={busyAccount}
+              onClick={() => void handleLogoutAllDevices()}
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign out all devices
+            </Button>
+          </div>
+
+          {/* Danger Zone: Workspace Deletion (Owner only) */}
+          {isOwner && tenant ? (
+            <div className="flex flex-col gap-3 pt-4 border-t border-[var(--bad)]">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-[var(--bad)]">Danger zone</div>
+                  <div className="text-[11px] text-[var(--tx3)]">
+                    Permanently delete workspace &ldquo;{tenant.name}&rdquo; and all encrypted vault
+                    records.
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowDeleteWs((v) => !v)}
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-[var(--bad)]" />
+                  {showDeleteWs ? 'Cancel' : 'Delete workspace'}
+                </Button>
+              </div>
+              {showDeleteWs ? (
+                <form
+                  onSubmit={handleDeleteWorkspace}
+                  className="rounded-md border border-[var(--bad)] bg-[var(--bg)] p-3 flex flex-col gap-2.5"
+                >
+                  <Field
+                    label={`Type workspace slug "${tenant.slug}" to confirm`}
+                  >
+                    <Input
+                      required
+                      value={deleteWsConfirmSlug}
+                      onChange={(e) => setDeleteWsConfirmSlug(e.target.value)}
+                      placeholder={tenant.slug}
+                      className="font-mono text-xs"
+                    />
+                  </Field>
+                  <Field label="Confirm with your account password">
+                    <Input
+                      type="password"
+                      required
+                      value={deleteWsPassword}
+                      onChange={(e) => setDeleteWsPassword(e.target.value)}
+                    />
+                  </Field>
+                  <div>
+                    <Button
+                      type="submit"
+                      variant="danger"
+                      size="sm"
+                      disabled={busyAccount || deleteWsConfirmSlug.trim() !== tenant.slug}
+                    >
+                      Permanently delete workspace
+                    </Button>
+                  </div>
+                </form>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </Modal>
 

@@ -437,8 +437,8 @@ export default function GetStartedWizardPage() {
       {
         mcpServers: {
           owner: {
-            command: 'node',
-            args: ['/path/to/true-autonomy/packages/mcp-client/dist/index.js'],
+            command: 'npx',
+            args: ['-y', 'true-autonomy-mcp'],
             env: {
               TRUE_AUTONOMY_URL: apiBase,
               TRUE_AUTONOMY_API_KEY: keyVal,
@@ -452,8 +452,8 @@ export default function GetStartedWizardPage() {
     ),
     codex: [
       '[mcp_servers.owner]',
-      'command = "node"',
-      'args = ["/path/to/true-autonomy/packages/mcp-client/dist/index.js"]',
+      'command = "npx"',
+      'args = ["-y", "true-autonomy-mcp"]',
       '',
       '[mcp_servers.owner.env]',
       `TRUE_AUTONOMY_URL = "${apiBase}"`,
@@ -464,8 +464,8 @@ export default function GetStartedWizardPage() {
       {
         mcpServers: {
           owner: {
-            command: 'node',
-            args: ['/path/to/true-autonomy/packages/mcp-client/dist/index.js'],
+            command: 'npx',
+            args: ['-y', 'true-autonomy-mcp'],
             env: {
               TRUE_AUTONOMY_URL: apiBase,
               TRUE_AUTONOMY_API_KEY: keyVal,
@@ -481,8 +481,8 @@ export default function GetStartedWizardPage() {
       {
         mcpServers: {
           owner: {
-            command: 'node',
-            args: ['/path/to/true-autonomy/packages/mcp-client/dist/index.js'],
+            command: 'npx',
+            args: ['-y', 'true-autonomy-mcp'],
             env: {
               TRUE_AUTONOMY_URL: apiBase,
               TRUE_AUTONOMY_API_KEY: keyVal,

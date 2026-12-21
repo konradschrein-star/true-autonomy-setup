@@ -46,8 +46,22 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
   password_hash TEXT NOT NULL,
+  session_version INTEGER NOT NULL DEFAULT 1,
+  totp_secret_enc TEXT,
+  totp_enabled BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash_sha256 TEXT NOT NULL UNIQUE,
+  purpose TEXT NOT NULL DEFAULT 'reset_password',
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS password_reset_tokens_user_idx ON password_reset_tokens (user_id);
 
 CREATE TABLE IF NOT EXISTS tenant_memberships (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -66,6 +80,8 @@ CREATE TABLE IF NOT EXISTS agent_api_keys (
   key_hash_sha256 TEXT NOT NULL UNIQUE,
   webhook_url TEXT,
   webhook_secret_enc TEXT,
+  max_spend_cents INTEGER,
+  max_requests_per_hour INTEGER,
   revoked_at TIMESTAMPTZ,
   last_used_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -294,6 +310,11 @@ CREATE TABLE IF NOT EXISTS telegram_message_links (
 
 ALTER TABLE tenant_policy_settings ADD COLUMN IF NOT EXISTS team_profile TEXT NOT NULL DEFAULT 'solo_builder';
 ALTER TABLE tenant_policy_settings ADD COLUMN IF NOT EXISTS autonomy_preset TEXT NOT NULL DEFAULT 'guided';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret_enc TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE agent_api_keys ADD COLUMN IF NOT EXISTS max_spend_cents INTEGER;
+ALTER TABLE agent_api_keys ADD COLUMN IF NOT EXISTS max_requests_per_hour INTEGER;
 `;
 
 export const RLS_SQL = `

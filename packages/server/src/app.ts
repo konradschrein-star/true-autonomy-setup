@@ -9,29 +9,36 @@ import {
   agentApiKeys,
   appendAuditEntry,
   auditLog,
+  buildOtpAuthUri,
   buildPolicyBehaviorPreview,
   buildPresetPolicySettings,
   builtInVaultItems,
   channelConfigs,
   ContactOwnerInputSchema,
   decryptTenantSecret,
+  decryptWithMasterKey,
   DirectiveTypeSchema,
   domainMatches,
   encryptTenantSecret,
+  encryptWithMasterKey,
   EscalationEngine,
   escalations,
+  evaluatePolicyGate,
   generateToken,
+  generateTotpSecretBase32,
   hashPassword,
   hqAgentConfigs,
   isWithinOffHours,
   normalizeDomain,
   OffHoursConfigSchema,
+  passwordResetTokens,
   PolicyRuleActionSchema,
   PolicyRuleMatchSchema,
   policyRules,
   remoteSessions,
   sha256Hex,
   specialists,
+  spendLedgerEntries,
   standingSops,
   telegramMessageLinks,
   tenantMemberships,
@@ -45,21 +52,26 @@ import {
   verificationInboxes,
   verifyAuditChain,
   verifyPassword,
+  verifyTotpCode,
   type EscalationRow,
   type PolicyEnvelope,
   type TrueAutonomyDb,
   type VaultAdapter,
   type VerificationInboxAdapter,
 } from '@true-autonomy/core';
-import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import {
   createLiveChannelDispatcher,
+  verifySlackSignature,
   type BarkConfig,
   type ChannelDispatcher,
+  type DiscordConfig,
+  type ResendConfig,
+  type SlackConfig,
   type TelegramConfig,
 } from './adapters/channels.js';
 import { createLiveHqAgentAdapter, type HqAgentAdapter } from './adapters/hq-supervisor.js';
@@ -68,8 +80,14 @@ import {
   TenantVaultAdapterRouter,
 } from './adapters/vault-adapters.js';
 import {
+  buildClearSessionCookie,
+  buildSessionCookie,
+  COCKPIT_COOKIE_NAME,
+  parseCookieValue,
   signCockpitSession,
+  signTwoFactorChallenge,
   verifyCockpitSession,
+  verifyTwoFactorChallenge,
   type CockpitSessionPayload,
 } from './auth/session-auth.js';
 import { InMemoryScheduler, type JobScheduler } from './jobs/scheduler.js';
@@ -154,6 +172,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
   const { db, masterKekHex, sessionSecret } = options;
   const publicBaseUrl = options.publicBaseUrl.replace(/\/$/, '');
   const publicApiUrl = options.publicApiUrl.replace(/\/$/, '');
+  const isSecureCookie =
+    publicBaseUrl.startsWith('https://') || publicApiUrl.startsWith('https://');
   const deploymentMode = options.deploymentMode ?? 'multi_tenant';
   const allowLocalVaultBridge =
     options.allowLocalVaultBridge ?? deploymentMode === 'self_hosted';
@@ -232,6 +252,30 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       keyPrefix: 'auth_signup',
       windowMs: options.rateLimitOverrides?.windowMs ?? 5 * 60 * 1000,
       maxRequests: options.rateLimitOverrides?.authMax ?? 20,
+    }),
+  );
+  app.use(
+    '/v1/auth/2fa/verify',
+    createRateLimiter({
+      keyPrefix: 'auth_2fa',
+      windowMs: options.rateLimitOverrides?.windowMs ?? 5 * 60 * 1000,
+      maxRequests: options.rateLimitOverrides?.authMax ?? 25,
+    }),
+  );
+  app.use(
+    '/v1/auth/forgot-password',
+    createRateLimiter({
+      keyPrefix: 'auth_forgot',
+      windowMs: options.rateLimitOverrides?.windowMs ?? 15 * 60 * 1000,
+      maxRequests: options.rateLimitOverrides?.authMax ?? 10,
+    }),
+  );
+  app.use(
+    '/v1/auth/reset-password',
+    createRateLimiter({
+      keyPrefix: 'auth_reset',
+      windowMs: options.rateLimitOverrides?.windowMs ?? 15 * 60 * 1000,
+      maxRequests: options.rateLimitOverrides?.authMax ?? 15,
     }),
   );
   app.use(
@@ -340,14 +384,26 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     });
 
     const token = signCockpitSession(
-      { userId: user!.id, tenantId: tenant.id, email: user!.email, role: 'owner' },
+      {
+        userId: user!.id,
+        tenantId: tenant.id,
+        email: user!.email,
+        role: 'owner',
+        sv: user!.sessionVersion,
+      },
       sessionSecret,
     );
+    c.header('Set-Cookie', buildSessionCookie(token, isSecureCookie));
 
     return c.json(
       {
         token,
-        user: { id: user!.id, email: user!.email, displayName: user!.displayName },
+        user: {
+          id: user!.id,
+          email: user!.email,
+          displayName: user!.displayName,
+          totpEnabled: false,
+        },
         tenant: {
           id: tenant.id,
           slug: tenant.slug,
@@ -388,19 +444,43 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       .limit(1);
     if (!tenant) return c.json({ error: 'Tenant not found.' }, 404);
 
+    if (user.totpEnabled && user.totpSecretEnc) {
+      const challengeToken = signTwoFactorChallenge(
+        {
+          userId: user.id,
+          tenantId: tenant.id,
+          email: user.email,
+          role: membership.role as 'owner' | 'core_ops',
+          sv: user.sessionVersion,
+        },
+        sessionSecret,
+      );
+      return c.json({
+        requiresTwoFactor: true,
+        challengeToken,
+      });
+    }
+
     const token = signCockpitSession(
       {
         userId: user.id,
         tenantId: tenant.id,
         email: user.email,
         role: membership.role as 'owner' | 'core_ops',
+        sv: user.sessionVersion,
       },
       sessionSecret,
     );
+    c.header('Set-Cookie', buildSessionCookie(token, isSecureCookie));
 
     return c.json({
       token,
-      user: { id: user.id, email: user.email, displayName: user.displayName },
+      user: {
+        id: user.id,
+        email: user.email,
+        displayName: user.displayName,
+        totpEnabled: user.totpEnabled,
+      },
       tenant: {
         id: tenant.id,
         slug: tenant.slug,
@@ -411,14 +491,82 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     });
   });
 
-  async function authenticateCockpit(
-    c: Context,
+  // Complete TOTP 2FA login challenge
+  app.post('/v1/auth/2fa/verify', async (c) => {
+    const schema = z.object({
+      challengeToken: z.string().min(10),
+      code: z.string().min(6).max(12),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid 2FA verification payload.' }, 400);
+
+    const challenge = verifyTwoFactorChallenge(parsed.data.challengeToken, sessionSecret);
+    if (!challenge) return c.json({ error: '2FA challenge expired. Please sign in again.' }, 401);
+
+    const [user] = await db.select().from(users).where(eq(users.id, challenge.userId)).limit(1);
+    if (!user || !user.totpEnabled || !user.totpSecretEnc || user.sessionVersion !== challenge.sv) {
+      return c.json({ error: 'Invalid 2FA session.' }, 401);
+    }
+
+    const secret = decryptWithMasterKey(user.totpSecretEnc, masterKekHex);
+    if (!verifyTotpCode(secret, parsed.data.code, now().getTime())) {
+      return c.json({ error: 'Invalid 6-digit authenticator code.' }, 401);
+    }
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, challenge.tenantId)).limit(1);
+    if (!tenant) return c.json({ error: 'Workspace not found.' }, 404);
+
+    const token = signCockpitSession(
+      {
+        userId: user.id,
+        tenantId: tenant.id,
+        email: user.email,
+        role: challenge.role,
+        sv: user.sessionVersion,
+      },
+      sessionSecret,
+    );
+    c.header('Set-Cookie', buildSessionCookie(token, isSecureCookie));
+
+    return c.json({
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        displayName: user.displayName,
+        totpEnabled: true,
+      },
+      tenant: {
+        id: tenant.id,
+        slug: tenant.slug,
+        name: tenant.name,
+        ownerDisplayName: tenant.ownerDisplayName,
+        killSwitchActive: tenant.killSwitchActive,
+      },
+    });
+  });
+
+  app.post('/v1/auth/logout', (c) => {
+    c.header('Set-Cookie', buildClearSessionCookie(isSecureCookie));
+    return c.json({ ok: true });
+  });
+
+  async function resolveCockpitSessionToken(
+    rawTok: string | null,
     opts?: { requireOwner?: boolean },
-  ): Promise<{ ok: true; sess: CockpitSessionPayload } | { ok: false; response: Response }> {
-    const tok = bearerToken(c.req.header('authorization'));
-    if (!tok) return { ok: false, response: c.json({ error: 'Unauthorized' }, 401) };
-    const decoded = verifyCockpitSession(tok, sessionSecret);
-    if (!decoded) return { ok: false, response: c.json({ error: 'Unauthorized' }, 401) };
+  ): Promise<{ ok: true; sess: CockpitSessionPayload } | { ok: false; status: 401 | 403; error: string }> {
+    if (!rawTok) return { ok: false, status: 401, error: 'Unauthorized' };
+    const decoded = verifyCockpitSession(rawTok, sessionSecret);
+    if (!decoded) return { ok: false, status: 401, error: 'Unauthorized' };
+
+    const [userRow] = await db
+      .select({ sessionVersion: users.sessionVersion })
+      .from(users)
+      .where(eq(users.id, decoded.userId))
+      .limit(1);
+    if (!userRow || userRow.sessionVersion !== (decoded.sv ?? 1)) {
+      return { ok: false, status: 401, error: 'Session revoked. Please sign in again.' };
+    }
 
     const [membership] = await db
       .select({ role: tenantMemberships.role })
@@ -431,16 +579,235 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       )
       .limit(1);
     if (!membership) {
-      return { ok: false, response: c.json({ error: 'Membership revoked or not found.' }, 401) };
+      return { ok: false, status: 401, error: 'Membership revoked or not found.' };
     }
 
     const liveRole = membership.role as 'owner' | 'core_ops';
     if (opts?.requireOwner && liveRole !== 'owner') {
-      return { ok: false, response: c.json({ error: 'Owner role required for this action.' }, 403) };
+      return { ok: false, status: 403, error: 'Owner role required for this action.' };
     }
 
-    return { ok: true, sess: { ...decoded, role: liveRole } };
+    return { ok: true, sess: { ...decoded, role: liveRole, sv: userRow.sessionVersion } };
   }
+
+  async function authenticateCockpit(
+    c: Context,
+    opts?: { requireOwner?: boolean },
+  ): Promise<{ ok: true; sess: CockpitSessionPayload } | { ok: false; response: Response }> {
+    const rawTok =
+      bearerToken(c.req.header('authorization')) ??
+      parseCookieValue(c.req.header('cookie'), COCKPIT_COOKIE_NAME);
+    const resolved = await resolveCockpitSessionToken(rawTok, opts);
+    if (!resolved.ok) {
+      return { ok: false, response: c.json({ error: resolved.error }, resolved.status) };
+    }
+    return { ok: true, sess: resolved.sess };
+  }
+
+  app.post('/v1/auth/logout-all', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    await db
+      .update(users)
+      .set({ sessionVersion: sql`${users.sessionVersion} + 1` })
+      .where(eq(users.id, auth.sess.userId));
+    await appendAuditEntry(db, {
+      tenantId: auth.sess.tenantId,
+      eventType: 'auth.sessions_revoked',
+      actorKind: auth.sess.role === 'owner' ? 'owner' : 'system',
+      actorId: auth.sess.userId,
+      payload: { email: auth.sess.email },
+    });
+    c.header('Set-Cookie', buildClearSessionCookie(isSecureCookie));
+    return c.json({ ok: true });
+  });
+
+  // Owner/Operator Cockpit TOTP 2FA Management
+  app.post('/v1/auth/2fa/setup', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const [user] = await db.select().from(users).where(eq(users.id, auth.sess.userId)).limit(1);
+    if (!user) return c.json({ error: 'User not found' }, 404);
+
+    const secret = generateTotpSecretBase32(20);
+    const encrypted = encryptWithMasterKey(secret, masterKekHex);
+    await db
+      .update(users)
+      .set({ totpSecretEnc: encrypted, totpEnabled: false })
+      .where(eq(users.id, user.id));
+
+    return c.json({
+      secret,
+      otpauthUri: buildOtpAuthUri('True Autonomy', user.email, secret),
+    });
+  });
+
+  app.post('/v1/auth/2fa/enable', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const schema = z.object({ code: z.string().min(6).max(12) });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid authenticator code.' }, 400);
+
+    const [user] = await db.select().from(users).where(eq(users.id, auth.sess.userId)).limit(1);
+    if (!user || !user.totpSecretEnc) {
+      return c.json({ error: 'Start 2FA setup before enabling.' }, 400);
+    }
+
+    const secret = decryptWithMasterKey(user.totpSecretEnc, masterKekHex);
+    if (!verifyTotpCode(secret, parsed.data.code, now().getTime())) {
+      return c.json({ error: 'Code did not match. Verify device clock and try again.' }, 401);
+    }
+
+    await db.update(users).set({ totpEnabled: true }).where(eq(users.id, user.id));
+    await appendAuditEntry(db, {
+      tenantId: auth.sess.tenantId,
+      eventType: 'auth.2fa_enabled',
+      actorKind: auth.sess.role === 'owner' ? 'owner' : 'system',
+      actorId: user.id,
+      payload: { email: user.email },
+    });
+    return c.json({ ok: true, totpEnabled: true });
+  });
+
+  app.post('/v1/auth/2fa/disable', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const schema = z.object({
+      currentPassword: z.string().min(1),
+      code: z.string().min(6).max(12),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [user] = await db.select().from(users).where(eq(users.id, auth.sess.userId)).limit(1);
+    if (!user || !verifyPassword(parsed.data.currentPassword, user.passwordHash)) {
+      return c.json({ error: 'Current password is incorrect.' }, 401);
+    }
+    if (!user.totpEnabled || !user.totpSecretEnc) {
+      return c.json({ error: '2FA is not currently enabled.' }, 400);
+    }
+    const secret = decryptWithMasterKey(user.totpSecretEnc, masterKekHex);
+    if (!verifyTotpCode(secret, parsed.data.code, now().getTime())) {
+      return c.json({ error: 'Invalid 6-digit authenticator code.' }, 401);
+    }
+
+    await db
+      .update(users)
+      .set({ totpEnabled: false, totpSecretEnc: null })
+      .where(eq(users.id, user.id));
+    await appendAuditEntry(db, {
+      tenantId: auth.sess.tenantId,
+      eventType: 'auth.2fa_disabled',
+      actorKind: auth.sess.role === 'owner' ? 'owner' : 'system',
+      actorId: user.id,
+      payload: { email: user.email },
+    });
+    return c.json({ ok: true, totpEnabled: false });
+  });
+
+  // Self-service Forgot Password & Single-Use Token Password Reset (also handles operator invites)
+  app.post('/v1/auth/forgot-password', async (c) => {
+    const schema = z.object({ email: z.string().email() });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Valid email is required.' }, 400);
+
+    const email = parsed.data.email.trim().toLowerCase();
+    const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    if (user) {
+      const rawToken = generateToken(32);
+      const expiresAt = new Date(now().getTime() + 60 * 60 * 1000);
+      await db.insert(passwordResetTokens).values({
+        userId: user.id,
+        tokenHashSha256: sha256Hex(rawToken),
+        purpose: 'reset_password',
+        expiresAt,
+      });
+
+      const [membership] = await db
+        .select({ tenantId: tenantMemberships.tenantId })
+        .from(tenantMemberships)
+        .where(eq(tenantMemberships.userId, user.id))
+        .limit(1);
+      if (membership) {
+        const [tenant] = await db
+          .select()
+          .from(tenants)
+          .where(eq(tenants.id, membership.tenantId))
+          .limit(1);
+        const [resendRow] = await db
+          .select()
+          .from(channelConfigs)
+          .where(
+            and(
+              eq(channelConfigs.tenantId, membership.tenantId),
+              eq(channelConfigs.kind, 'resend'),
+              eq(channelConfigs.enabled, true),
+            ),
+          )
+          .limit(1);
+        if (tenant && resendRow) {
+          const cfg = JSON.parse(
+            decryptTenantSecret(resendRow.configEnc, tenant.encryptedDek, masterKekHex),
+          ) as ResendConfig;
+          const resetUrl = `${publicBaseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
+          await channels.sendResendTransactionalEmail?.(cfg, {
+            toEmail: user.email,
+            subject: `Reset your True Autonomy password (${tenant.name})`,
+            html: `<p>Click the link below within 60 minutes to reset your True Autonomy password:</p><p><a href="${escapeTgHtml(resetUrl)}">Reset Password</a></p>`,
+          });
+        }
+      }
+    }
+
+    // Always return generic 200 to prevent email enumeration
+    return c.json({
+      ok: true,
+      message:
+        'If an account exists and Resend email is configured for your workspace, a password reset link has been sent.',
+    });
+  });
+
+  app.post('/v1/auth/reset-password', async (c) => {
+    const schema = z.object({
+      token: z.string().min(16),
+      newPassword: z.string().min(8).max(128),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const tokenHash = sha256Hex(parsed.data.token.trim());
+    const [row] = await db
+      .select()
+      .from(passwordResetTokens)
+      .where(
+        and(
+          eq(passwordResetTokens.tokenHashSha256, tokenHash),
+          isNull(passwordResetTokens.usedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!row || row.expiresAt.getTime() <= now().getTime()) {
+      return c.json({ error: 'Reset or invite link is invalid or expired.' }, 400);
+    }
+
+    const stamp = now();
+    await db
+      .update(passwordResetTokens)
+      .set({ usedAt: stamp })
+      .where(eq(passwordResetTokens.id, row.id));
+
+    await db
+      .update(users)
+      .set({
+        passwordHash: hashPassword(parsed.data.newPassword),
+        sessionVersion: sql`${users.sessionVersion} + 1`,
+      })
+      .where(eq(users.id, row.userId));
+
+    return c.json({ ok: true, purpose: row.purpose });
+  });
 
   app.get('/v1/auth/me', async (c) => {
     const auth = await authenticateCockpit(c);
@@ -455,7 +822,12 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     if (!tenant) return c.json({ error: 'Tenant not found' }, 404);
 
     const [user] = await db
-      .select({ id: users.id, email: users.email, displayName: users.displayName })
+      .select({
+        id: users.id,
+        email: users.email,
+        displayName: users.displayName,
+        totpEnabled: users.totpEnabled,
+      })
       .from(users)
       .where(eq(users.id, sess.userId))
       .limit(1);
@@ -599,9 +971,11 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         tenantId: tenant.id,
         email: auth.sess.email,
         role: 'owner',
+        sv: auth.sess.sv ?? 1,
       },
       sessionSecret,
     );
+    c.header('Set-Cookie', buildSessionCookie(token, isSecureCookie));
 
     return c.json(
       {
@@ -649,9 +1023,11 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         tenantId: tenant.id,
         email: auth.sess.email,
         role: membership.role as 'owner' | 'core_ops',
+        sv: auth.sess.sv ?? 1,
       },
       sessionSecret,
     );
+    c.header('Set-Cookie', buildSessionCookie(token, isSecureCookie));
 
     return c.json({
       token,
@@ -674,12 +1050,66 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     return engine.authenticateApiKey(tok);
   }
 
+  async function enforceApiKeyQuotas(
+    tenantId: string,
+    apiKeyId: string,
+    spendEstimateCents: number,
+  ): Promise<{ ok: true } | { ok: false; status: 403 | 429; error: string }> {
+    const [keyRow] = await db
+      .select({
+        maxSpendCents: agentApiKeys.maxSpendCents,
+        maxRequestsPerHour: agentApiKeys.maxRequestsPerHour,
+      })
+      .from(agentApiKeys)
+      .where(and(eq(agentApiKeys.tenantId, tenantId), eq(agentApiKeys.id, apiKeyId)))
+      .limit(1);
+    if (!keyRow) return { ok: true };
+
+    if (keyRow.maxSpendCents !== null && spendEstimateCents > keyRow.maxSpendCents) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Requested spend (${spendEstimateCents}c) exceeds per-agent key limit (${keyRow.maxSpendCents}c).`,
+      };
+    }
+
+    if (keyRow.maxRequestsPerHour !== null && keyRow.maxRequestsPerHour > 0) {
+      const hourAgo = new Date(now().getTime() - 60 * 60 * 1000);
+      const [cnt] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(escalations)
+        .where(
+          and(
+            eq(escalations.tenantId, tenantId),
+            eq(escalations.apiKeyId, apiKeyId),
+            gte(escalations.createdAt, hourAgo),
+          ),
+        );
+      if ((cnt?.count ?? 0) >= keyRow.maxRequestsPerHour) {
+        return {
+          ok: false,
+          status: 429,
+          error: `Per-agent hourly escalation quota (${keyRow.maxRequestsPerHour}/hr) exceeded.`,
+        };
+      }
+    }
+
+    return { ok: true };
+  }
+
   app.post('/v1/owner/requests', async (c) => {
     const auth = await authenticateWorker(c.req.header('authorization'));
     if (!auth) return c.json({ error: 'Unauthorized' }, 401);
 
     const parsed = ContactOwnerInputSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const quota = await enforceApiKeyQuotas(
+      auth.tenant.id,
+      auth.apiKeyId,
+      parsed.data.spend_estimate_cents,
+    );
+    if (!quota.ok) return c.json({ error: quota.error }, quota.status);
 
     if (parsed.data.callback_webhook_url) {
       try {
@@ -922,6 +1352,21 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
               },
             });
           }
+        }
+        const quota = await enforceApiKeyQuotas(
+          auth.tenant.id,
+          auth.apiKeyId,
+          parsed.data.spend_estimate_cents,
+        );
+        if (!quota.ok) {
+          return c.json({
+            jsonrpc: '2.0',
+            id: rpc.id ?? null,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ error: quota.error }) }],
+            },
+          });
         }
         const created = await engine.submitOwnerRequest(auth.tenant.id, auth.apiKeyId, parsed.data);
         if (!created.deduplicated) {
@@ -1495,24 +1940,16 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     return c.json({ ok: true, killSwitchActive: false });
   });
 
-  // Real-time Server-Sent Events stream for Cockpit live updates
+  // Real-time Server-Sent Events stream for Cockpit live updates (prefers HttpOnly cookie; zero query-token leak in browser)
   app.get('/v1/cockpit/events', async (c) => {
-    const rawTok = bearerToken(c.req.header('authorization')) ?? c.req.query('token') ?? null;
-    if (!rawTok) return c.json({ error: 'Unauthorized' }, 401);
-    const decoded = verifyCockpitSession(rawTok, sessionSecret);
-    if (!decoded) return c.json({ error: 'Unauthorized' }, 401);
-
-    const [membership] = await db
-      .select({ role: tenantMemberships.role })
-      .from(tenantMemberships)
-      .where(
-        and(
-          eq(tenantMemberships.tenantId, decoded.tenantId),
-          eq(tenantMemberships.userId, decoded.userId),
-        ),
-      )
-      .limit(1);
-    if (!membership) return c.json({ error: 'Unauthorized' }, 401);
+    const rawTok =
+      bearerToken(c.req.header('authorization')) ??
+      parseCookieValue(c.req.header('cookie'), COCKPIT_COOKIE_NAME) ??
+      c.req.query('token') ??
+      null;
+    const resolved = await resolveCockpitSessionToken(rawTok);
+    if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
+    const decoded = resolved.sess;
 
     c.header('Cache-Control', 'no-cache, no-transform');
     c.header('X-Accel-Buffering', 'no');
@@ -2506,6 +2943,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         label: agentApiKeys.label,
         keyPrefix: agentApiKeys.keyPrefix,
         webhookUrl: agentApiKeys.webhookUrl,
+        maxSpendCents: agentApiKeys.maxSpendCents,
+        maxRequestsPerHour: agentApiKeys.maxRequestsPerHour,
         revokedAt: agentApiKeys.revokedAt,
         lastUsedAt: agentApiKeys.lastUsedAt,
         createdAt: agentApiKeys.createdAt,
@@ -2661,6 +3100,166 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     }
 
     return c.json({ ok: true });
+  });
+
+  // Custom Policy Gate Dry-Run Sandbox (evaluates live policy + custom rules with zero DB writes)
+  app.post('/v1/cockpit/policy/simulate', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      kind: z.enum(['approval', 'blocker', 'human_task', 'login_required', 'refusal', 'clarification']).default('approval'),
+      urgency: z.enum(['normal', 'high', 'critical']).default('normal'),
+      spendEstimateCents: z.number().int().min(0).default(0),
+      irreversible: z.boolean().default(false),
+      targetDomain: z.string().max(255).optional(),
+      loginProvider: z.enum(['google', 'password_totp', 'email_otp', 'passkey', 'generic']).optional(),
+      remoteSessionMode: z.enum(['none', 'novnc', 'external_link']).default('none'),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const { settings, spend } = await engine.loadTenantPolicy(sess.tenantId);
+    const input = {
+      idempotency_key: 'sandbox-dry-run-01',
+      kind: parsed.data.kind,
+      urgency: parsed.data.urgency,
+      summary: 'Policy Gate dry-run simulation',
+      spend_estimate_cents: parsed.data.spendEstimateCents,
+      irreversible: parsed.data.irreversible,
+      ...(parsed.data.targetDomain?.trim()
+        ? {
+            login_context: {
+              target_domain: parsed.data.targetDomain.trim(),
+              provider: parsed.data.loginProvider ?? 'generic',
+            },
+          }
+        : {}),
+      ...(parsed.data.remoteSessionMode !== 'none'
+        ? {
+            remote_session:
+              parsed.data.remoteSessionMode === 'novnc'
+                ? { mode: 'novnc' as const, rfb_host: '127.0.0.1', rfb_port: 5900 }
+                : { mode: 'external_link' as const, external_url: 'https://remote.example.com/s/demo' },
+          }
+        : {}),
+      wait_seconds: 0,
+    };
+
+    const envelope = evaluatePolicyGate(input, settings, spend, now());
+    return c.json({
+      envelope,
+      spend24h: spend,
+      autonomyPreset: settings.autonomyPreset ?? 'guided',
+      teamProfile: settings.teamProfile ?? 'solo_builder',
+    });
+  });
+
+  // Per-Agent Fleet Analytics (escalation counts, auto-resolution, refusals, 24h spend, & quotas)
+  app.get('/v1/cockpit/agent-stats', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const keys = await db
+      .select({
+        id: agentApiKeys.id,
+        label: agentApiKeys.label,
+        keyPrefix: agentApiKeys.keyPrefix,
+        webhookUrl: agentApiKeys.webhookUrl,
+        maxSpendCents: agentApiKeys.maxSpendCents,
+        maxRequestsPerHour: agentApiKeys.maxRequestsPerHour,
+        lastUsedAt: agentApiKeys.lastUsedAt,
+        createdAt: agentApiKeys.createdAt,
+      })
+      .from(agentApiKeys)
+      .where(and(eq(agentApiKeys.tenantId, sess.tenantId), isNull(agentApiKeys.revokedAt)))
+      .orderBy(desc(agentApiKeys.createdAt));
+
+    const escRows = await db
+      .select({
+        apiKeyId: escalations.apiKeyId,
+        kind: escalations.kind,
+        status: escalations.status,
+        resolvedByTier: escalations.resolvedByTier,
+        createdAt: escalations.createdAt,
+      })
+      .from(escalations)
+      .where(eq(escalations.tenantId, sess.tenantId));
+
+    const dayAgo = new Date(now().getTime() - 24 * 60 * 60 * 1000);
+    const spendRows = await db
+      .select({
+        apiKeyId: escalations.apiKeyId,
+        amountCents: spendLedgerEntries.amountCents,
+      })
+      .from(spendLedgerEntries)
+      .innerJoin(escalations, eq(escalations.id, spendLedgerEntries.escalationId))
+      .where(
+        and(
+          eq(spendLedgerEntries.tenantId, sess.tenantId),
+          inArray(spendLedgerEntries.status, ['reserved', 'committed']),
+          gte(spendLedgerEntries.createdAt, dayAgo),
+        ),
+      );
+
+    const openSet = new Set([
+      'open',
+      'triaging',
+      'hq_acting',
+      'awaiting_specialist',
+      'awaiting_owner',
+      'awaiting_handback_review',
+    ]);
+
+    const stats = keys.map((k) => {
+      const rows = escRows.filter((e) => e.apiKeyId === k.id);
+      const spent24hCents = spendRows
+        .filter((s) => s.apiKeyId === k.id)
+        .reduce((sum, r) => sum + r.amountCents, 0);
+      return {
+        ...k,
+        totalRequests: rows.length,
+        openRequests: rows.filter((r) => openSet.has(r.status)).length,
+        hqAutoResolved: rows.filter((r) => r.resolvedByTier === 'hq_agent').length,
+        ownerResolved: rows.filter((r) => r.resolvedByTier === 'owner').length,
+        refusals: rows.filter((r) => r.kind === 'refusal').length,
+        spent24hCents,
+      };
+    });
+
+    return c.json({ agents: stats });
+  });
+
+  // Owner Workspace Deletion (GDPR / clean teardown, requires slug + password verification)
+  app.delete('/v1/cockpit/workspace', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      confirmSlug: z.string().min(1),
+      password: z.string().min(1),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [user] = await db.select().from(users).where(eq(users.id, sess.userId)).limit(1);
+    if (!tenant || !user) return c.json({ error: 'Workspace or owner not found.' }, 404);
+    if (parsed.data.confirmSlug.trim() !== tenant.slug) {
+      return c.json({ error: 'Workspace slug confirmation did not match.' }, 400);
+    }
+    if (!verifyPassword(parsed.data.password, user.passwordHash)) {
+      return c.json({ error: 'Password verification failed.' }, 401);
+    }
+
+    noVncProxy.revokeAllForTenant(sess.tenantId, 'workspace_deleted');
+    coordinator.revokeHqTokensForTenant(sess.tenantId);
+    await db.delete(tenants).where(eq(tenants.id, sess.tenantId));
+    c.header('Set-Cookie', buildClearSessionCookie(isSecureCookie));
+    return c.json({ ok: true, deletedTenantId: sess.tenantId });
   });
 
   // Standing SOPs
@@ -3002,6 +3601,93 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     );
   });
 
+  // Invite Team Operator via Single-Use Magic Setup Link (no plaintext password sharing!)
+  app.post('/v1/cockpit/members/invite', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      email: z.string().email(),
+      displayName: z.string().min(1).max(100),
+      role: z.enum(['core_ops', 'owner']).default('core_ops'),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const email = parsed.data.email.trim().toLowerCase();
+    const existing = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    if (existing[0]) {
+      return c.json({ error: 'A user account with this email already exists.' }, 409);
+    }
+
+    // Create account with unguessable random password until invitee completes /reset-password
+    const [createdUser] = await db
+      .insert(users)
+      .values({
+        email,
+        displayName: parsed.data.displayName.trim(),
+        passwordHash: hashPassword(generateToken(32)),
+      })
+      .returning();
+
+    await db.insert(tenantMemberships).values({
+      tenantId: sess.tenantId,
+      userId: createdUser!.id,
+      role: parsed.data.role,
+    });
+
+    const inviteToken = generateToken(32);
+    await db.insert(passwordResetTokens).values({
+      userId: createdUser!.id,
+      tokenHashSha256: sha256Hex(inviteToken),
+      purpose: 'operator_invite',
+      expiresAt: new Date(now().getTime() + 48 * 60 * 60 * 1000),
+    });
+
+    const inviteUrl = `${publicBaseUrl}/reset-password?token=${encodeURIComponent(inviteToken)}&invite=1`;
+    let emailed = false;
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [resendRow] = await db
+      .select()
+      .from(channelConfigs)
+      .where(
+        and(
+          eq(channelConfigs.tenantId, sess.tenantId),
+          eq(channelConfigs.kind, 'resend'),
+          eq(channelConfigs.enabled, true),
+        ),
+      )
+      .limit(1);
+
+    if (tenant && resendRow) {
+      const cfg = JSON.parse(
+        decryptTenantSecret(resendRow.configEnc, tenant.encryptedDek, masterKekHex),
+      ) as ResendConfig;
+      const sendRes = await channels.sendResendTransactionalEmail?.(cfg, {
+        toEmail: email,
+        subject: `You were invited to ${tenant.name} on True Autonomy`,
+        html: `<p>You have been invited as <strong>${parsed.data.role}</strong> on <strong>${escapeTgHtml(tenant.name)}</strong>.</p><p><a href="${escapeTgHtml(inviteUrl)}">Set your password and join</a> (expires in 48 hours).</p>`,
+      });
+      emailed = Boolean(sendRes?.ok);
+    }
+
+    return c.json(
+      {
+        member: {
+          userId: createdUser!.id,
+          email: createdUser!.email,
+          displayName: createdUser!.displayName,
+          role: parsed.data.role,
+        },
+        inviteUrl,
+        emailed,
+      },
+      201,
+    );
+  });
+
   app.delete('/v1/cockpit/members/:userId', async (c) => {
     const auth = await authenticateCockpit(c, { requireOwner: true });
     if (!auth.ok) return auth.response;
@@ -3201,14 +3887,14 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     return c.json({ ok: true });
   });
 
-  // Channels Setup (Telegram, Bark, Resend, Webhook) + Test Bark Ring
+  // Channels Setup (Telegram, Bark, Slack, Discord, Resend, Webhook) + Universal Channel Tester
   app.post('/v1/cockpit/channels', async (c) => {
     const auth = await authenticateCockpit(c, { requireOwner: true });
     if (!auth.ok) return auth.response;
     const sess = auth.sess;
 
     const schema = z.object({
-      kind: z.enum(['telegram', 'bark', 'resend', 'webhook']),
+      kind: z.enum(['telegram', 'bark', 'resend', 'webhook', 'slack', 'discord']),
       label: z.string().min(1).max(100),
       routingRole: z.enum(['owner_normal', 'owner_critical', 'specialist_dispatch']).default('owner_normal'),
       config: z.record(z.unknown()),
@@ -3232,6 +3918,28 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
           allowPrivateTargets: allowPrivateOutbound,
           label: 'Channel webhook url',
         });
+      } else if (parsed.data.kind === 'discord') {
+        const webhookUrl = String(configToStore.webhookUrl ?? '');
+        assertSafeOutboundUrl(webhookUrl, {
+          allowPrivateTargets: allowPrivateOutbound,
+          label: 'Discord webhookUrl',
+        });
+      } else if (parsed.data.kind === 'slack') {
+        const webhookUrl = typeof configToStore.webhookUrl === 'string' ? configToStore.webhookUrl.trim() : '';
+        const botToken = typeof configToStore.botToken === 'string' ? configToStore.botToken.trim() : '';
+        const channelId = typeof configToStore.channelId === 'string' ? configToStore.channelId.trim() : '';
+        if (!webhookUrl && (!botToken || !channelId)) {
+          return c.json(
+            { error: 'Slack requires either a Webhook URL or a Bot Token + Channel ID.' },
+            400,
+          );
+        }
+        if (webhookUrl) {
+          assertSafeOutboundUrl(webhookUrl, {
+            allowPrivateTargets: allowPrivateOutbound,
+            label: 'Slack webhookUrl',
+          });
+        }
       } else if (parsed.data.kind === 'telegram') {
         const existingSecret =
           typeof configToStore.webhookSecret === 'string' && configToStore.webhookSecret.length >= 16
@@ -3342,6 +4050,69 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     return c.json(result, result.ok ? 200 : 502);
   });
 
+  // Universal Channel Connectivity Test (Telegram, Bark, Slack, Discord, Webhook, Resend)
+  app.post('/v1/cockpit/channels/:id/test', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid channel ID' }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [row] = await db
+      .select()
+      .from(channelConfigs)
+      .where(and(eq(channelConfigs.tenantId, sess.tenantId), eq(channelConfigs.id, idParsed.data)))
+      .limit(1);
+    if (!tenant || !row) return c.json({ error: 'Channel not found.' }, 404);
+
+    const cfg = JSON.parse(decryptTenantSecret(row.configEnc, tenant.encryptedDek, masterKekHex)) as Record<
+      string,
+      unknown
+    >;
+    const testPayload = {
+      escalationId: `test-${row.kind}`,
+      ownerDisplayName: tenant.ownerDisplayName,
+      kind: 'test',
+      urgency: 'high' as const,
+      summary: `Connectivity test from True Autonomy (${row.label}).`,
+      cockpitUrl: `${publicBaseUrl}/inbox`,
+      isOffHours: false,
+      allowBarkCriticalOverride: true,
+    };
+
+    let result;
+    if (row.kind === 'telegram') {
+      result = await channels.sendTelegram(cfg as unknown as TelegramConfig, testPayload);
+    } else if (row.kind === 'bark') {
+      result = await channels.sendBark(cfg as unknown as BarkConfig, {
+        ...testPayload,
+        urgency: 'critical',
+      });
+    } else if (row.kind === 'slack') {
+      result = (await channels.sendSlack?.(cfg as unknown as SlackConfig, testPayload)) ?? {
+        ok: false,
+        channel: 'slack',
+        error: 'Slack dispatcher not available',
+      };
+    } else if (row.kind === 'discord') {
+      result = (await channels.sendDiscord?.(cfg as unknown as DiscordConfig, testPayload)) ?? {
+        ok: false,
+        channel: 'discord',
+        error: 'Discord dispatcher not available',
+      };
+    } else if (row.kind === 'webhook') {
+      result = await channels.sendSignedWebhook(String(cfg.url ?? ''), String(cfg.secret ?? ''), testPayload);
+    } else if (row.kind === 'resend') {
+      result = await channels.sendResendEmail(cfg as unknown as ResendConfig, sess.email, testPayload);
+    } else {
+      return c.json({ error: `Unsupported channel kind: ${row.kind}` }, 400);
+    }
+
+    return c.json(result, result.ok ? 200 : 502);
+  });
+
   // Agent API Keys
   app.post('/v1/cockpit/api-keys', async (c) => {
     const auth = await authenticateCockpit(c, { requireOwner: true });
@@ -3352,6 +4123,8 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       label: z.string().min(1).max(100),
       webhookUrl: z.string().url().optional(),
       webhookSecret: z.string().min(16).optional(),
+      maxSpendCents: z.number().int().min(0).nullable().optional(),
+      maxRequestsPerHour: z.number().int().min(1).max(10000).nullable().optional(),
     });
     const parsed = schema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
@@ -3374,6 +4147,21 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         ? { url: parsed.data.webhookUrl, secret: parsed.data.webhookSecret }
         : undefined,
     );
+
+    if (parsed.data.maxSpendCents !== undefined || parsed.data.maxRequestsPerHour !== undefined) {
+      await db
+        .update(agentApiKeys)
+        .set({
+          ...(parsed.data.maxSpendCents !== undefined
+            ? { maxSpendCents: parsed.data.maxSpendCents }
+            : {}),
+          ...(parsed.data.maxRequestsPerHour !== undefined
+            ? { maxRequestsPerHour: parsed.data.maxRequestsPerHour }
+            : {}),
+        })
+        .where(eq(agentApiKeys.id, created.id));
+    }
+
     return c.json(created, 201);
   });
 
@@ -3563,7 +4351,300 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     return c.json({ ok: true, ...result });
   });
 
-  // Full CRUD Delete / Revoke endpoints + Telegram setWebhook helper
+  // Full Inline Edit (PATCH) + Delete / Revoke endpoints + Slack/Telegram Webhooks
+  app.patch('/v1/cockpit/sops/:id', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid SOP ID' }, 400);
+
+    const schema = z.object({
+      title: z.string().min(2).max(160).optional(),
+      bodyMarkdown: z.string().min(5).max(10000).optional(),
+      tags: z.array(z.string()).optional(),
+      active: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [updated] = await db
+      .update(standingSops)
+      .set({ ...parsed.data, updatedAt: now() })
+      .where(and(eq(standingSops.tenantId, auth.sess.tenantId), eq(standingSops.id, idParsed.data)))
+      .returning();
+    if (!updated) return c.json({ error: 'SOP not found.' }, 404);
+    return c.json({ sop: updated });
+  });
+
+  app.patch('/v1/cockpit/rules/:id', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid rule ID' }, 400);
+
+    const schema = z.object({
+      name: z.string().min(2).max(120).optional(),
+      priority: z.number().int().optional(),
+      enabled: z.boolean().optional(),
+      match: PolicyRuleMatchSchema.optional(),
+      action: PolicyRuleActionSchema.optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const { match, action, ...rest } = parsed.data;
+    const [updated] = await db
+      .update(policyRules)
+      .set({
+        ...rest,
+        ...(match !== undefined ? { matchJson: match } : {}),
+        ...(action !== undefined ? { actionJson: action } : {}),
+      })
+      .where(and(eq(policyRules.tenantId, auth.sess.tenantId), eq(policyRules.id, idParsed.data)))
+      .returning();
+    if (!updated) return c.json({ error: 'Policy rule not found.' }, 404);
+    return c.json({ rule: updated });
+  });
+
+  app.patch('/v1/cockpit/specialists/:id', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid specialist ID' }, 400);
+
+    const schema = z.object({
+      displayName: z.string().min(1).max(100).optional(),
+      email: z.string().email().optional(),
+      telegramChatId: z.string().nullable().optional(),
+      trustTier: TrustTierSchema.optional(),
+      skills: z.array(z.string()).optional(),
+      maxSpendCents: z.number().int().min(0).optional(),
+      slaMinutes: z.number().int().min(5).max(1440).optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [updated] = await db
+      .update(specialists)
+      .set(parsed.data)
+      .where(and(eq(specialists.tenantId, auth.sess.tenantId), eq(specialists.id, idParsed.data)))
+      .returning();
+    if (!updated) return c.json({ error: 'Specialist not found.' }, 404);
+    return c.json({ specialist: updated });
+  });
+
+  app.patch('/v1/cockpit/vault-items/:id', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid vault item ID' }, 400);
+
+    const schema = z.object({
+      label: z.string().min(1).max(120).optional(),
+      domain: z.string().min(1).max(255).optional(),
+      folder: z.string().max(100).optional(),
+      username: z.string().min(1).optional(),
+      password: z.string().min(1).optional(),
+      totpSeed: z.string().nullable().optional(),
+      allowHqAutologin: z.boolean().optional(),
+      humanOnly: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, auth.sess.tenantId)).limit(1);
+    if (!tenant) return c.json({ error: 'Tenant not found.' }, 404);
+
+    const { username, password, totpSeed, domain, ...rest } = parsed.data;
+    const [updated] = await db
+      .update(builtInVaultItems)
+      .set({
+        ...rest,
+        ...(domain !== undefined ? { domain: normalizeDomain(domain) || domain.trim().toLowerCase() } : {}),
+        ...(username !== undefined
+          ? { usernameEnc: encryptTenantSecret(username, tenant.encryptedDek, masterKekHex) }
+          : {}),
+        ...(password !== undefined
+          ? { passwordEnc: encryptTenantSecret(password, tenant.encryptedDek, masterKekHex) }
+          : {}),
+        ...(totpSeed !== undefined
+          ? {
+              totpSeedEnc: totpSeed
+                ? encryptTenantSecret(totpSeed, tenant.encryptedDek, masterKekHex)
+                : null,
+            }
+          : {}),
+      })
+      .where(
+        and(
+          eq(builtInVaultItems.tenantId, auth.sess.tenantId),
+          eq(builtInVaultItems.id, idParsed.data),
+        ),
+      )
+      .returning({
+        id: builtInVaultItems.id,
+        label: builtInVaultItems.label,
+        domain: builtInVaultItems.domain,
+        folder: builtInVaultItems.folder,
+        allowHqAutologin: builtInVaultItems.allowHqAutologin,
+        humanOnly: builtInVaultItems.humanOnly,
+      });
+    if (!updated) return c.json({ error: 'Vault item not found.' }, 404);
+    return c.json({ item: updated });
+  });
+
+  app.patch('/v1/cockpit/api-keys/:id', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid API key ID' }, 400);
+
+    const schema = z.object({
+      label: z.string().min(1).max(100).optional(),
+      webhookUrl: z.string().url().nullable().optional(),
+      webhookSecret: z.string().min(16).optional(),
+      maxSpendCents: z.number().int().min(0).nullable().optional(),
+      maxRequestsPerHour: z.number().int().min(1).max(10000).nullable().optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    if (parsed.data.webhookUrl) {
+      try {
+        assertSafeOutboundUrl(parsed.data.webhookUrl, {
+          allowPrivateTargets: allowPrivateOutbound,
+          label: 'API key webhookUrl',
+        });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : 'Invalid webhookUrl' }, 400);
+      }
+    }
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, auth.sess.tenantId)).limit(1);
+    if (!tenant) return c.json({ error: 'Tenant not found.' }, 404);
+
+    const { webhookSecret, ...rest } = parsed.data;
+    const [updated] = await db
+      .update(agentApiKeys)
+      .set({
+        ...rest,
+        ...(webhookSecret !== undefined
+          ? { webhookSecretEnc: encryptTenantSecret(webhookSecret, tenant.encryptedDek, masterKekHex) }
+          : {}),
+      })
+      .where(
+        and(
+          eq(agentApiKeys.tenantId, auth.sess.tenantId),
+          eq(agentApiKeys.id, idParsed.data),
+          isNull(agentApiKeys.revokedAt),
+        ),
+      )
+      .returning({
+        id: agentApiKeys.id,
+        label: agentApiKeys.label,
+        keyPrefix: agentApiKeys.keyPrefix,
+        webhookUrl: agentApiKeys.webhookUrl,
+        maxSpendCents: agentApiKeys.maxSpendCents,
+        maxRequestsPerHour: agentApiKeys.maxRequestsPerHour,
+      });
+    if (!updated) return c.json({ error: 'Active API key not found.' }, 404);
+    return c.json({ apiKey: updated });
+  });
+
+  // Slack Interactive Block Kit Callback Webhook (HMAC-SHA256 verified via X-Slack-Signature)
+  app.post('/v1/webhooks/slack/:tenantSlug', async (c) => {
+    const slug = c.req.param('tenantSlug');
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.slug, slug)).limit(1);
+    if (!tenant) return c.json({ error: 'Not found' }, 404);
+
+    const [slackRow] = await db
+      .select()
+      .from(channelConfigs)
+      .where(and(eq(channelConfigs.tenantId, tenant.id), eq(channelConfigs.kind, 'slack')))
+      .limit(1);
+    if (!slackRow) return c.json({ error: 'Slack channel not configured' }, 404);
+
+    const slackCfg = JSON.parse(
+      decryptTenantSecret(slackRow.configEnc, tenant.encryptedDek, masterKekHex),
+    ) as SlackConfig;
+
+    const rawBody = await c.req.text();
+    const tsHeader = c.req.header('x-slack-request-timestamp') ?? '';
+    const sigHeader = c.req.header('x-slack-signature') ?? '';
+    if (
+      !slackCfg.signingSecret ||
+      !verifySlackSignature({
+        signingSecret: slackCfg.signingSecret,
+        timestampHeader: tsHeader,
+        signatureHeader: sigHeader,
+        rawBody,
+        nowMs: now().getTime(),
+      })
+    ) {
+      return c.json({ error: 'Invalid Slack signature.' }, 401);
+    }
+
+    type SlackInteractionPayload = {
+      user?: { id?: string; username?: string };
+      actions?: { action_id?: string; value?: string }[];
+    };
+    let payloadObj: SlackInteractionPayload | null = null;
+    try {
+      const params = new URLSearchParams(rawBody);
+      const rawPayload = params.get('payload');
+      payloadObj = rawPayload
+        ? (JSON.parse(rawPayload) as SlackInteractionPayload)
+        : (JSON.parse(rawBody) as SlackInteractionPayload);
+    } catch {
+      return c.json({ error: 'Malformed Slack interaction payload.' }, 400);
+    }
+
+    const action = payloadObj?.actions?.[0];
+    const escalationId = action?.value ?? '';
+    const actionId = action?.action_id ?? '';
+    const slackActor = `slack:${payloadObj?.user?.username || payloadObj?.user?.id || 'operator'}`;
+
+    const directiveMap: Record<
+      string,
+      { directiveType: 'approved' | 'handled_externally_resume' | 'terminate_task'; msg: string }
+    > = {
+      ta_approve: {
+        directiveType: 'approved',
+        msg: `${tenant.ownerDisplayName} approved via Slack.`,
+      },
+      ta_handled: {
+        directiveType: 'handled_externally_resume',
+        msg: `${tenant.ownerDisplayName} handled this step externally via Slack. Continue remaining work.`,
+      },
+      ta_terminate: {
+        directiveType: 'terminate_task',
+        msg: `${tenant.ownerDisplayName} instructed you to stop this task via Slack.`,
+      },
+    };
+    const chosen = directiveMap[actionId];
+    if (!chosen || !UuidSchema.safeParse(escalationId).success) {
+      return c.json({ ok: true, ignored: true });
+    }
+
+    try {
+      const resolved = await engine.resolveByOwner(tenant.id, escalationId, slackActor, {
+        directiveType: chosen.directiveType,
+        message: chosen.msg,
+      });
+      noVncProxy.revokeSessions(resolved.revokedSessionIds, 'resolved_via_slack');
+      coordinator.notifyResolved(resolved.escalation, tenant.ownerDisplayName);
+      return c.json({
+        replace_original: true,
+        text: `[RESOLVED: ${chosen.directiveType}] ${resolved.escalation.summary}`,
+      });
+    } catch {
+      return c.json({
+        response_type: 'ephemeral',
+        text: 'This escalation has already been resolved.',
+      });
+    }
+  });
+
   app.delete('/v1/cockpit/sops/:id', async (c) => {
     const auth = await authenticateCockpit(c, { requireOwner: true });
     if (!auth.ok) return auth.response;

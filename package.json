@@ -13,6 +13,7 @@
     "dev:web": "pnpm --filter @true-autonomy/web dev",
     "build": "pnpm -r build",
     "test": "pnpm -r test",
+    "test:e2e": "pnpm --filter @true-autonomy/server exec tsx scripts/e2e-browser.ts",
     "typecheck": "pnpm -r typecheck"
   }
 }

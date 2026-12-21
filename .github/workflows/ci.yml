@@ -36,3 +36,10 @@ jobs:
         env:
           NEXT_PUBLIC_API_URL: http://localhost:7940
         run: COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm build
+
+      - name: Run real-browser Playwright E2E suite (PGlite + Next.js 15 + Chromium)
+        run: |
+          if [ ! -x /usr/bin/google-chrome ] && [ ! -x /usr/bin/chromium ]; then
+            COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm --filter @true-autonomy/server exec playwright-core install chromium --with-deps
+          fi
+          COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm test:e2e
