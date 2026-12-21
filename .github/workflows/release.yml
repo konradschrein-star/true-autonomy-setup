@@ -75,12 +75,15 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Publish true-autonomy-mcp to npm (when NPM_TOKEN is configured)
-        if: ${{ secrets.NPM_TOKEN != '' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          cd packages/mcp-client
-          npm publish --access public
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            cd packages/mcp-client
+            npm publish --access public
+          else
+            echo "Skipping npm publish (NPM_TOKEN secret not configured)."
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
