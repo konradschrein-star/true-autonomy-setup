@@ -108,6 +108,7 @@ export const tenantPolicySettings = pgTable('tenant_policy_settings', {
   hqEnabled: boolean('hq_enabled').notNull().default(true),
   hqCanActOnScreen: boolean('hq_can_act_on_screen').notNull().default(false),
   hqCanBlindFillVault: boolean('hq_can_blind_fill_vault').notNull().default(false),
+  hqScreenSimpleHumanTasks: boolean('hq_screen_simple_human_tasks').notNull().default(false),
   hqSingleSpendCapCents: integer('hq_single_spend_cap_cents').notNull().default(0),
   hqDailySpendCapCents: integer('hq_daily_spend_cap_cents').notNull().default(0),
   vaSingleSpendCapCents: integer('va_single_spend_cap_cents').notNull().default(5000),
@@ -166,6 +167,33 @@ export const hqAgentConfigs = pgTable('hq_agent_configs', {
   modelName: text('model_name').notNull().default(''),
   credentialsEnc: text('credentials_enc'),
   timeoutSeconds: integer('timeout_seconds').notNull().default(30),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const runpodDeployments = pgTable('runpod_deployments', {
+  tenantId: uuid('tenant_id')
+    .primaryKey()
+    .references(() => tenants.id, { onDelete: 'cascade' }),
+  apiKeyEnc: text('api_key_enc').notNull(),
+  vllmApiKeyEnc: text('vllm_api_key_enc'),
+  mode: text('mode').notNull().default('serverless'), // 'serverless' | 'pod'
+  profileId: text('profile_id').notNull().default('qwen4_serverless_fp8'),
+  modelName: text('model_name').notNull().default('Qwen/Qwen4-35B-A3B-FP8'),
+  dockerImage: text('docker_image').notNull().default('vllm/vllm-openai:qwen4'),
+  gpuTarget: text('gpu_target').notNull().default('ADA_48_PRO'),
+  dataCenterId: text('data_center_id'),
+  networkVolumeId: text('network_volume_id'),
+  networkVolumeSizeGb: integer('network_volume_size_gb').notNull().default(80),
+  resourceId: text('resource_id'), // RunPod endpoint ID or pod ID
+  endpointUrl: text('endpoint_url'), // OpenAI-compatible /v1 base URL
+  status: text('status').notNull().default('configured'), // configured | provisioning | running | stopped | error | terminated
+  estimatedHourlyCents: integer('estimated_hourly_cents').notNull().default(189),
+  estimatedMonthlyStorageCents: integer('estimated_monthly_storage_cents').notNull().default(560),
+  autoStopHours: integer('auto_stop_hours').notNull().default(4),
+  autoWiredToHq: boolean('auto_wired_to_hq').notNull().default(true),
+  lastError: text('last_error'),
+  lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 

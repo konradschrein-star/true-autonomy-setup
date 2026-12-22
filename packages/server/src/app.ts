@@ -3,6 +3,8 @@ import {
   AUTONOMY_PRESETS,
   AutonomyPresetSchema,
   HQ_PROVIDER_PRESETS,
+  RUNPOD_QWEN4_PROFILES,
+  RunPodProfileIdSchema,
   SOP_STARTER_TEMPLATES,
   TEAM_PROFILES,
   TeamProfileSchema,
@@ -23,9 +25,11 @@ import {
   encryptWithMasterKey,
   EscalationEngine,
   escalations,
+  estimateRunPodMonthlyCost,
   evaluatePolicyGate,
   generateToken,
   generateTotpSecretBase32,
+  getRunPodQwenProfile,
   hashPassword,
   hqAgentConfigs,
   isWithinOffHours,
@@ -36,6 +40,7 @@ import {
   PolicyRuleMatchSchema,
   policyRules,
   remoteSessions,
+  runpodDeployments,
   sha256Hex,
   specialists,
   spendLedgerEntries,
@@ -76,6 +81,11 @@ import {
 } from './adapters/channels.js';
 import { createLiveHqAgentAdapter, type HqAgentAdapter } from './adapters/hq-supervisor.js';
 import {
+  createLiveRunPodAdapter,
+  RunPodApiError,
+  type RunPodAdapter,
+} from './adapters/runpod.js';
+import {
   PostgresVerificationInbox,
   TenantVaultAdapterRouter,
 } from './adapters/vault-adapters.js';
@@ -113,6 +123,7 @@ export interface ServerAppOptions {
     windowMs?: number;
   };
   hqAdapter?: HqAgentAdapter;
+  runpodAdapter?: RunPodAdapter;
   channels?: ChannelDispatcher;
   vaultAdapter?: VaultAdapter;
   inboxAdapter?: VerificationInboxAdapter;
@@ -197,6 +208,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
   const engine = new EscalationEngine(db, { masterKekHex, now });
   const noVncProxy = options.noVncProxy ?? new ManagedNoVncProxy(noVncOrigins);
   const hqAdapter = options.hqAdapter ?? createLiveHqAgentAdapter();
+  const runpodAdapter = options.runpodAdapter ?? createLiveRunPodAdapter();
   const channels = options.channels ?? createLiveChannelDispatcher();
   const scheduler = options.scheduler ?? new InMemoryScheduler();
   const inboundInbox = new PostgresVerificationInbox(db, masterKekHex);
@@ -3041,6 +3053,7 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
     hqEnabled: z.boolean().optional(),
     hqCanActOnScreen: z.boolean().optional(),
     hqCanBlindFillVault: z.boolean().optional(),
+    hqScreenSimpleHumanTasks: z.boolean().optional(),
     hqSingleSpendCapCents: z.number().int().min(0).optional(),
     hqDailySpendCapCents: z.number().int().min(0).optional(),
     vaSingleSpendCapCents: z.number().int().min(0).optional(),
@@ -3491,6 +3504,609 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       },
       failed ? 502 : 200,
     );
+  });
+
+  // ===========================================================================
+  // RunPod Qwen4 GPU Control Plane (REST v2: Serverless Scale-to-Zero & On-Demand Pods)
+  // ===========================================================================
+  app.get('/v1/cockpit/runpod/status', async (c) => {
+    const auth = await authenticateCockpit(c);
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [dep] = await db
+      .select()
+      .from(runpodDeployments)
+      .where(eq(runpodDeployments.tenantId, sess.tenantId))
+      .limit(1);
+
+    const defaultProfiles = RUNPOD_QWEN4_PROFILES.map((profile) => ({
+      profile,
+      liveHourlyUsd: profile.defaultHourlyUsd,
+      liveAvailability: 'LIVE_CHECK_REQUIRED',
+      matchedGpuName:
+        profile.mode === 'serverless' ? profile.gpuPools.join(' / ') : profile.podGpuIds[0]!,
+      cost: estimateRunPodMonthlyCost({ profileId: profile.id }),
+    }));
+
+    let liveStatus: Record<string, unknown> | null = null;
+    let balance: { balanceAmount: number; billingMode: string } | null = null;
+
+    if (dep && tenant && c.req.query('refresh') === '1') {
+      const apiKey = decryptTenantSecret(dep.apiKeyEnc, tenant.encryptedDek, masterKekHex);
+      try {
+        balance = await runpodAdapter.getBalance(apiKey).catch(() => null);
+        if (dep.resourceId && dep.mode === 'serverless') {
+          const epInfo = await runpodAdapter.getEndpoint(apiKey, dep.resourceId);
+          liveStatus = {
+            workers: epInfo.endpoint.workers,
+            health: epInfo.health?.workers ?? null,
+            requestUrls: epInfo.endpoint.requestUrls ?? null,
+          };
+          const ready = epInfo.health?.workers?.ready ?? 0;
+          const running = epInfo.health?.workers?.running ?? 0;
+          const nextStatus = ready > 0 || running > 0 ? 'running' : 'idle_zero';
+          await db
+            .update(runpodDeployments)
+            .set({ status: nextStatus, lastError: null, lastSyncedAt: now(), updatedAt: now() })
+            .where(eq(runpodDeployments.tenantId, sess.tenantId));
+          dep.status = nextStatus;
+        } else if (dep.resourceId && dep.mode === 'pod') {
+          const pod = await runpodAdapter.getPod(apiKey, dep.resourceId);
+          liveStatus = {
+            podStatus: pod.status,
+            actions: pod.actions,
+            costPerHr: pod.cost,
+            stopAt: pod.stopAt,
+            dataCenterId: pod.dataCenterId,
+          };
+          const nextStatus = pod.status.toLowerCase();
+          await db
+            .update(runpodDeployments)
+            .set({
+              status: nextStatus,
+              estimatedHourlyCents: Math.round((pod.cost || 0) * 100),
+              lastError: null,
+              lastSyncedAt: now(),
+              updatedAt: now(),
+            })
+            .where(eq(runpodDeployments.tenantId, sess.tenantId));
+          dep.status = nextStatus;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to sync RunPod resource status.';
+        await db
+          .update(runpodDeployments)
+          .set({ lastError: msg, lastSyncedAt: now(), updatedAt: now() })
+          .where(eq(runpodDeployments.tenantId, sess.tenantId));
+        dep.lastError = msg;
+      }
+    }
+
+    return c.json({
+      profiles: defaultProfiles,
+      balance,
+      liveStatus,
+      deployment: dep
+        ? {
+            hasApiKey: true,
+            mode: dep.mode,
+            profileId: dep.profileId,
+            modelName: dep.modelName,
+            dockerImage: dep.dockerImage,
+            gpuTarget: dep.gpuTarget,
+            dataCenterId: dep.dataCenterId,
+            networkVolumeId: dep.networkVolumeId,
+            networkVolumeSizeGb: dep.networkVolumeSizeGb,
+            resourceId: dep.resourceId,
+            endpointUrl: dep.endpointUrl,
+            status: dep.status,
+            estimatedHourlyCents: dep.estimatedHourlyCents,
+            estimatedMonthlyStorageCents: dep.estimatedMonthlyStorageCents,
+            autoStopHours: dep.autoStopHours,
+            autoWiredToHq: dep.autoWiredToHq,
+            lastError: dep.lastError,
+            lastSyncedAt: dep.lastSyncedAt,
+            updatedAt: dep.updatedAt,
+          }
+        : null,
+    });
+  });
+
+  app.post('/v1/cockpit/runpod/catalog', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({ apiKey: z.string().min(8).max(256).optional() });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [dep] = await db
+      .select()
+      .from(runpodDeployments)
+      .where(eq(runpodDeployments.tenantId, sess.tenantId))
+      .limit(1);
+
+    const apiKey =
+      parsed.data.apiKey?.trim() ||
+      (dep && tenant
+        ? decryptTenantSecret(dep.apiKeyEnc, tenant.encryptedDek, masterKekHex)
+        : '');
+    if (!apiKey) {
+      return c.json({ error: 'Provide a RunPod API key to inspect live GPU prices & balance.' }, 400);
+    }
+
+    try {
+      const catalog = await runpodAdapter.getCatalog(apiKey);
+      return c.json(catalog);
+    } catch (err) {
+      const status = err instanceof RunPodApiError && err.status === 401 ? 401 : 502;
+      return c.json(
+        { error: err instanceof Error ? err.message : 'RunPod catalog lookup failed.' },
+        status,
+      );
+    }
+  });
+
+  app.post('/v1/cockpit/runpod/provision', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      apiKey: z.string().min(8).max(256).optional(),
+      profileId: RunPodProfileIdSchema.default('qwen4_serverless_fp8'),
+      modelNameOverride: z.string().min(3).max(160).optional(),
+      dataCenterId: z.string().min(2).max(32).optional(),
+      existingVolumeId: z.string().min(2).max(64).optional(),
+      createVolume: z.boolean().default(true),
+      volumeSizeGb: z.number().int().min(10).max(2048).optional(),
+      cloud: z.enum(['SECURE', 'COMMUNITY']).default('SECURE'),
+      gpuIdOverride: z.string().min(2).max(120).optional(),
+      minWorkers: z.number().int().min(0).max(3).default(0),
+      maxWorkers: z.number().int().min(1).max(5).default(1),
+      idleTimeoutSeconds: z.number().int().min(5).max(1800).default(60),
+      autoStopHours: z.number().int().min(0).max(72).default(4),
+      hfToken: z.string().max(256).optional(),
+      autoWireToHq: z.boolean().default(true),
+      enableVaCostShield: z.boolean().default(true),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    if (!tenant) return c.json({ error: 'Tenant not found.' }, 404);
+
+    const [existingDep] = await db
+      .select()
+      .from(runpodDeployments)
+      .where(eq(runpodDeployments.tenantId, sess.tenantId))
+      .limit(1);
+
+    const apiKey =
+      parsed.data.apiKey?.trim() ||
+      (existingDep
+        ? decryptTenantSecret(existingDep.apiKeyEnc, tenant.encryptedDek, masterKekHex)
+        : '');
+    if (!apiKey) {
+      return c.json({ error: 'RunPod API key is required.' }, 400);
+    }
+
+    const profile = getRunPodQwenProfile(parsed.data.profileId);
+    const effectiveModel = parsed.data.modelNameOverride?.trim() || profile.modelName;
+    const volumeSizeGb = parsed.data.volumeSizeGb ?? profile.recommendedVolumeGb;
+
+    try {
+      const balance = await runpodAdapter.getBalance(apiKey);
+      if (balance.billingMode === 'PREPAID' && balance.balanceAmount < 0.25) {
+        return c.json(
+          {
+            error: `RunPod prepaid balance ($${balance.balanceAmount.toFixed(2)}) is too low to provision a GPU + Network Volume. Add credits on RunPod first.`,
+          },
+          402,
+        );
+      }
+
+      let volumeId = parsed.data.existingVolumeId?.trim() || existingDep?.networkVolumeId || undefined;
+      let dataCenterId = parsed.data.dataCenterId?.trim() || existingDep?.dataCenterId || undefined;
+
+      if (!volumeId && parsed.data.createVolume) {
+        if (!dataCenterId) {
+          const cat = await runpodAdapter.getCatalog(apiKey);
+          const euPreferred = cat.storageDatacenters.find((d) => /^EU/i.test(d.id));
+          dataCenterId = euPreferred?.id ?? cat.storageDatacenters[0]?.id ?? 'EU-RO-1';
+        }
+        const vol = await runpodAdapter.createNetworkVolume(apiKey, {
+          name: `ta-qwen4-${tenant.slug.slice(0, 18)}`,
+          sizeGb: volumeSizeGb,
+          dataCenterId,
+          type: 'STANDARD',
+        });
+        volumeId = vol.id;
+        dataCenterId = vol.dataCenter || dataCenterId;
+      }
+
+      const stamp = now();
+      let resourceId: string;
+      let openAiBaseUrl: string;
+      let gpuTarget: string;
+      let hqBearerToken: string;
+      let vllmApiKeyEnc: string | null = null;
+      let initialStatus: string;
+      let hourlyCents = Math.round(profile.defaultHourlyUsd * 100);
+
+      if (profile.mode === 'serverless') {
+        const created = await runpodAdapter.createQwenServerlessEndpoint(apiKey, {
+          name: `ta-qwen4-${tenant.slug.slice(0, 18)}`,
+          profileId: profile.id,
+          modelNameOverride: effectiveModel,
+          volumeId,
+          dataCenterId,
+          minWorkers: parsed.data.minWorkers,
+          maxWorkers: parsed.data.maxWorkers,
+          idleTimeoutSeconds: parsed.data.idleTimeoutSeconds,
+          hfToken: parsed.data.hfToken,
+        });
+        resourceId = created.endpoint.id;
+        openAiBaseUrl = created.openAiBaseUrl;
+        gpuTarget = created.gpuTarget;
+        hqBearerToken = apiKey; // RunPod edge auth on LOAD_BALANCER serverless endpoints
+        initialStatus = parsed.data.minWorkers > 0 ? 'provisioning' : 'idle_zero';
+      } else {
+        const vllmApiKey = `ta_vllm_${generateToken(24)}`;
+        vllmApiKeyEnc = encryptTenantSecret(vllmApiKey, tenant.encryptedDek, masterKekHex);
+        const created = await runpodAdapter.createQwenPod(apiKey, {
+          name: `ta-qwen4-${tenant.slug.slice(0, 18)}`,
+          profileId: profile.id,
+          modelNameOverride: effectiveModel,
+          gpuId: parsed.data.gpuIdOverride,
+          cloud: parsed.data.cloud,
+          volumeId,
+          volumeSizeGb,
+          dataCenterId,
+          autoStopHours: parsed.data.autoStopHours,
+          vllmApiKey,
+          hfToken: parsed.data.hfToken,
+        });
+        resourceId = created.pod.id;
+        openAiBaseUrl = created.openAiBaseUrl;
+        gpuTarget = created.gpuTarget;
+        hqBearerToken = vllmApiKey;
+        initialStatus = created.pod.status.toLowerCase();
+        if (created.pod.cost > 0) {
+          hourlyCents = Math.round(created.pod.cost * 100);
+        }
+      }
+
+      const cost = estimateRunPodMonthlyCost({
+        profileId: profile.id,
+        hourlyComputeUsd: hourlyCents / 100,
+        volumeSizeGb,
+      });
+
+      const apiKeyEnc = encryptTenantSecret(apiKey, tenant.encryptedDek, masterKekHex);
+      await db
+        .insert(runpodDeployments)
+        .values({
+          tenantId: sess.tenantId,
+          apiKeyEnc,
+          vllmApiKeyEnc,
+          mode: profile.mode,
+          profileId: profile.id,
+          modelName: effectiveModel,
+          dockerImage: profile.dockerImage,
+          gpuTarget,
+          dataCenterId: dataCenterId ?? null,
+          networkVolumeId: volumeId ?? null,
+          networkVolumeSizeGb: volumeSizeGb,
+          resourceId,
+          endpointUrl: openAiBaseUrl,
+          status: initialStatus,
+          estimatedHourlyCents: hourlyCents,
+          estimatedMonthlyStorageCents: Math.round(cost.storageMonthlyUsd * 100),
+          autoStopHours: parsed.data.autoStopHours,
+          autoWiredToHq: parsed.data.autoWireToHq,
+          lastError: null,
+          lastSyncedAt: stamp,
+          updatedAt: stamp,
+        })
+        .onConflictDoUpdate({
+          target: runpodDeployments.tenantId,
+          set: {
+            apiKeyEnc,
+            vllmApiKeyEnc,
+            mode: profile.mode,
+            profileId: profile.id,
+            modelName: effectiveModel,
+            dockerImage: profile.dockerImage,
+            gpuTarget,
+            dataCenterId: dataCenterId ?? null,
+            networkVolumeId: volumeId ?? null,
+            networkVolumeSizeGb: volumeSizeGb,
+            resourceId,
+            endpointUrl: openAiBaseUrl,
+            status: initialStatus,
+            estimatedHourlyCents: hourlyCents,
+            estimatedMonthlyStorageCents: Math.round(cost.storageMonthlyUsd * 100),
+            autoStopHours: parsed.data.autoStopHours,
+            autoWiredToHq: parsed.data.autoWireToHq,
+            lastError: null,
+            lastSyncedAt: stamp,
+            updatedAt: stamp,
+          },
+        });
+
+      if (parsed.data.autoWireToHq) {
+        const hqCredsEnc = encryptTenantSecret(hqBearerToken, tenant.encryptedDek, masterKekHex);
+        await db
+          .insert(hqAgentConfigs)
+          .values({
+            tenantId: sess.tenantId,
+            adapterKind: 'model_api',
+            provider: 'openai_compatible',
+            endpointUrl: openAiBaseUrl,
+            modelName: effectiveModel,
+            credentialsEnc: hqCredsEnc,
+            timeoutSeconds: 120,
+            updatedAt: stamp,
+          })
+          .onConflictDoUpdate({
+            target: hqAgentConfigs.tenantId,
+            set: {
+              adapterKind: 'model_api',
+              provider: 'openai_compatible',
+              endpointUrl: openAiBaseUrl,
+              modelName: effectiveModel,
+              credentialsEnc: hqCredsEnc,
+              timeoutSeconds: 120,
+              updatedAt: stamp,
+            },
+          });
+      }
+
+      if (parsed.data.enableVaCostShield) {
+        await db
+          .update(tenantPolicySettings)
+          .set({
+            hqEnabled: true,
+            hqScreenSimpleHumanTasks: true,
+            updatedAt: stamp,
+          })
+          .where(eq(tenantPolicySettings.tenantId, sess.tenantId));
+      }
+
+      await appendAuditEntry(db, {
+        tenantId: sess.tenantId,
+        eventType: 'runpod.provisioned',
+        actorKind: 'owner',
+        actorId: sess.userId,
+        payload: {
+          mode: profile.mode,
+          profileId: profile.id,
+          modelName: effectiveModel,
+          gpuTarget,
+          dataCenterId: dataCenterId ?? null,
+          networkVolumeId: volumeId ?? null,
+          networkVolumeSizeGb: volumeSizeGb,
+          resourceId,
+          autoWiredToHq: parsed.data.autoWireToHq,
+          enableVaCostShield: parsed.data.enableVaCostShield,
+        },
+      });
+
+      coordinator.emitTenantEvent(sess.tenantId, 'policy.updated', { runpodResourceId: resourceId });
+
+      return c.json(
+        {
+          ok: true,
+          mode: profile.mode,
+          resourceId,
+          endpointUrl: openAiBaseUrl,
+          modelName: effectiveModel,
+          networkVolumeId: volumeId ?? null,
+          dataCenterId: dataCenterId ?? null,
+          autoWiredToHq: parsed.data.autoWireToHq,
+          enableVaCostShield: parsed.data.enableVaCostShield,
+          cost,
+        },
+        201,
+      );
+    } catch (err) {
+      const status = err instanceof RunPodApiError && err.status === 401 ? 401 : 502;
+      return c.json(
+        { error: err instanceof Error ? err.message : 'RunPod provisioning failed.' },
+        status,
+      );
+    }
+  });
+
+  app.post('/v1/cockpit/runpod/action', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const schema = z.object({
+      action: z.enum(['start', 'stop', 'restart', 'scale_to_zero', 'warm_worker', 'wire_hq']),
+      autoStopHours: z.number().int().min(0).max(72).optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [dep] = await db
+      .select()
+      .from(runpodDeployments)
+      .where(eq(runpodDeployments.tenantId, sess.tenantId))
+      .limit(1);
+    if (!tenant || !dep || !dep.resourceId) {
+      return c.json({ error: 'No RunPod Qwen4 deployment found for this workspace.' }, 404);
+    }
+
+    const apiKey = decryptTenantSecret(dep.apiKeyEnc, tenant.encryptedDek, masterKekHex);
+    const stamp = now();
+
+    try {
+      if (parsed.data.action === 'wire_hq') {
+        if (!dep.endpointUrl) return c.json({ error: 'Deployment has no endpoint URL.' }, 400);
+        const hqToken =
+          dep.mode === 'pod' && dep.vllmApiKeyEnc
+            ? decryptTenantSecret(dep.vllmApiKeyEnc, tenant.encryptedDek, masterKekHex)
+            : apiKey;
+        const hqCredsEnc = encryptTenantSecret(hqToken, tenant.encryptedDek, masterKekHex);
+        await db
+          .insert(hqAgentConfigs)
+          .values({
+            tenantId: sess.tenantId,
+            adapterKind: 'model_api',
+            provider: 'openai_compatible',
+            endpointUrl: dep.endpointUrl,
+            modelName: dep.modelName,
+            credentialsEnc: hqCredsEnc,
+            timeoutSeconds: 120,
+            updatedAt: stamp,
+          })
+          .onConflictDoUpdate({
+            target: hqAgentConfigs.tenantId,
+            set: {
+              adapterKind: 'model_api',
+              provider: 'openai_compatible',
+              endpointUrl: dep.endpointUrl,
+              modelName: dep.modelName,
+              credentialsEnc: hqCredsEnc,
+              timeoutSeconds: 120,
+              updatedAt: stamp,
+            },
+          });
+        await db
+          .update(runpodDeployments)
+          .set({ autoWiredToHq: true, updatedAt: stamp })
+          .where(eq(runpodDeployments.tenantId, sess.tenantId));
+        return c.json({ ok: true, action: 'wire_hq', endpointUrl: dep.endpointUrl });
+      }
+
+      if (dep.mode === 'serverless') {
+        if (parsed.data.action === 'scale_to_zero' || parsed.data.action === 'stop') {
+          await runpodAdapter.updateEndpointWorkers(apiKey, dep.resourceId, { min: 0 });
+          await db
+            .update(runpodDeployments)
+            .set({ status: 'idle_zero', lastSyncedAt: stamp, updatedAt: stamp })
+            .where(eq(runpodDeployments.tenantId, sess.tenantId));
+        } else if (parsed.data.action === 'warm_worker' || parsed.data.action === 'start') {
+          await runpodAdapter.updateEndpointWorkers(apiKey, dep.resourceId, { min: 1 });
+          await db
+            .update(runpodDeployments)
+            .set({ status: 'running', lastSyncedAt: stamp, updatedAt: stamp })
+            .where(eq(runpodDeployments.tenantId, sess.tenantId));
+        } else {
+          return c.json({ error: 'Action not supported on serverless endpoint.' }, 400);
+        }
+      } else {
+        const podAct =
+          parsed.data.action === 'scale_to_zero'
+            ? 'stop'
+            : parsed.data.action === 'warm_worker'
+              ? 'start'
+              : parsed.data.action;
+        const stopHrs = parsed.data.autoStopHours ?? dep.autoStopHours;
+        const stopAtIso =
+          podAct === 'start' && stopHrs > 0
+            ? new Date(stamp.getTime() + stopHrs * 3600_000).toISOString()
+            : undefined;
+        const updatedPod = await runpodAdapter.podAction(apiKey, dep.resourceId, podAct, stopAtIso);
+        await db
+          .update(runpodDeployments)
+          .set({
+            status: updatedPod.status.toLowerCase(),
+            lastSyncedAt: stamp,
+            updatedAt: stamp,
+          })
+          .where(eq(runpodDeployments.tenantId, sess.tenantId));
+      }
+
+      await appendAuditEntry(db, {
+        tenantId: sess.tenantId,
+        eventType: 'runpod.action',
+        actorKind: 'owner',
+        actorId: sess.userId,
+        payload: { action: parsed.data.action, resourceId: dep.resourceId, mode: dep.mode },
+      });
+
+      return c.json({ ok: true, action: parsed.data.action });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'RunPod lifecycle action failed.' },
+        502,
+      );
+    }
+  });
+
+  app.delete('/v1/cockpit/runpod', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+    const deleteVolume = c.req.query('deleteVolume') === '1';
+
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, sess.tenantId)).limit(1);
+    const [dep] = await db
+      .select()
+      .from(runpodDeployments)
+      .where(eq(runpodDeployments.tenantId, sess.tenantId))
+      .limit(1);
+    if (!tenant || !dep) return c.json({ error: 'No RunPod deployment configured.' }, 404);
+
+    const apiKey = decryptTenantSecret(dep.apiKeyEnc, tenant.encryptedDek, masterKekHex);
+    try {
+      if (dep.resourceId) {
+        if (dep.mode === 'serverless') {
+          await runpodAdapter.deleteEndpoint(apiKey, dep.resourceId);
+        } else {
+          await runpodAdapter.deletePod(apiKey, dep.resourceId);
+        }
+      }
+      if (deleteVolume && dep.networkVolumeId) {
+        await runpodAdapter.deleteNetworkVolume(apiKey, dep.networkVolumeId);
+      }
+
+      // Unwire HQ Supervisor if it was pointing directly at this terminated RunPod URL
+      if (dep.endpointUrl) {
+        const [hqCfg] = await db
+          .select({ endpointUrl: hqAgentConfigs.endpointUrl })
+          .from(hqAgentConfigs)
+          .where(eq(hqAgentConfigs.tenantId, sess.tenantId))
+          .limit(1);
+        if (hqCfg?.endpointUrl === dep.endpointUrl) {
+          await db.delete(hqAgentConfigs).where(eq(hqAgentConfigs.tenantId, sess.tenantId));
+        }
+      }
+
+      await db.delete(runpodDeployments).where(eq(runpodDeployments.tenantId, sess.tenantId));
+      await appendAuditEntry(db, {
+        tenantId: sess.tenantId,
+        eventType: 'runpod.terminated',
+        actorKind: 'owner',
+        actorId: sess.userId,
+        payload: {
+          resourceId: dep.resourceId,
+          mode: dep.mode,
+          deletedVolume: deleteVolume && Boolean(dep.networkVolumeId),
+          networkVolumeId: dep.networkVolumeId,
+        },
+      });
+
+      return c.json({
+        ok: true,
+        deletedResourceId: dep.resourceId,
+        deletedVolume: deleteVolume && Boolean(dep.networkVolumeId),
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to terminate RunPod deployment.' },
+        502,
+      );
+    }
   });
 
   // Live Vault connectivity & card-block check (returns metadata counts only, zero secrets)

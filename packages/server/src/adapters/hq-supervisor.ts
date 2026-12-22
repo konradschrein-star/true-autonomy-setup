@@ -55,8 +55,8 @@ function buildSystemPrompt(ctx: HqTriageContext): string {
     `- Allow screen action: ${ctx.envelope.allowHqScreenAction}`,
     `- Allow blind-fill login: ${ctx.envelope.allowHqBlindFill}`,
     ctx.autonomyPreset === 'full_autonomy'
-      ? `Posture: FULL AUTONOMY ("You should act"). Bias strongly toward resolving and unblocking the worker immediately whenever the request is reversible and inside the PolicyEnvelope above. Only escalate when human interaction (CAPTCHA, passkey, physical verification, or out-of-envelope authority) is genuinely required.`
-      : `If unsure, or if a human is required, return action "escalate_to_specialist" or "escalate_to_owner".`,
+      ? `Posture: FULL AUTONOMY ("You should act"). Bias strongly toward resolving and unblocking the worker immediately whenever the request is reversible and inside the PolicyEnvelope above. Shield human VAs from simple, routine tasks (option choices, straightforward clarifications, formatting checks, simple reversible approvals). Only escalate when genuine human intervention (CAPTCHA, passkey, physical verification, live browser interaction you cannot do, or out-of-envelope authority) is required.`
+      : `VA Cost-Shield: Resolve straightforward, low-risk, reversible blockers, option selections, and clarifications directly when clearly covered by Standing SOPs and inside the PolicyEnvelope so human VAs are not paged for simple work. If unsure, or if a real human is required, return action "escalate_to_specialist" or "escalate_to_owner".`,
     `Return ONLY valid JSON matching: {"action":"resolve"|"escalate_to_specialist"|"escalate_to_owner"|"uphold_refusal","directiveType":"approved"|"resume_with_instructions"|"handled_externally_resume"|"terminate_task"|"refusal_upheld","chosenOption"?:string,"message":string,"committedSpendCents"?:number}`,
     '',
     'Standing SOPs:',
@@ -65,7 +65,13 @@ function buildSystemPrompt(ctx: HqTriageContext): string {
 }
 
 function parseDecisionFromText(rawText: string): HqDecisionInput {
-  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+  // Strip Qwen4 / DeepSeek <think>...</think> reasoning tags and markdown code fences before extracting JSON
+  const cleaned = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```(?:json)?\s*/gi, '')
+    .replace(/```/g, '')
+    .trim();
+  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
   if (!jsonMatch) {
     return {
       action: 'escalate_to_owner',
@@ -89,6 +95,15 @@ function parseDecisionFromText(rawText: string): HqDecisionInput {
     };
   }
   return parsed.data;
+}
+
+function isRunPodUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host.endsWith('.api.runpod.ai') || host === 'api.runpod.ai' || host.endsWith('.proxy.runpod.net');
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -206,41 +221,77 @@ export function createLiveHqAgentAdapter(fetchImpl: typeof fetch = fetch): HqAge
           return parseDecisionFromText(data.content?.[0]?.text ?? '');
         }
 
-        // Default: OpenAI-compatible Chat Completions (works for OpenAI, Ollama, OpenRouter, vLLM, Gemini OpenAI endpoint)
+        // Default: OpenAI-compatible Chat Completions (works for OpenAI, Ollama, OpenRouter, RunPod vLLM Qwen4, Gemini OpenAI endpoint)
         const baseUrl = config.endpointUrl.replace(/\/$/, '');
         const url = baseUrl.endsWith('/chat/completions')
           ? baseUrl
           : `${baseUrl}/chat/completions`;
 
-        const res = await fetchImpl(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-          },
-          body: JSON.stringify({
+        const runpodTarget = isRunPodUrl(url);
+        const deadlineMs = Date.now() + Math.max(timeoutMs, runpodTarget ? 110_000 : timeoutMs);
+        const maxAttempts = runpodTarget ? 4 : 1;
+
+        let lastStatus = 0;
+        let useJsonResponseFormat = true;
+
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          const remainingMs = Math.max(5000, deadlineMs - Date.now());
+          const bodyObj: Record<string, unknown> = {
             model: config.modelName,
             temperature: 0.1,
-            response_format: { type: 'json_object' },
+            max_tokens: 700,
             messages: [
               { role: 'system', content: systemPrompt },
               { role: 'user', content: userPrompt },
             ],
-          }),
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-
-        if (!res.ok) {
-          return {
-            action: 'escalate_to_owner',
-            message: `HQ Model API returned HTTP ${res.status}; escalated fail-closed.`,
           };
+          if (useJsonResponseFormat) {
+            bodyObj.response_format = { type: 'json_object' };
+          }
+
+          const res = await fetchImpl(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+            },
+            body: JSON.stringify(bodyObj),
+            signal: AbortSignal.timeout(remainingMs),
+          });
+
+          if (res.ok) {
+            const data = (await res.json()) as {
+              choices?: { message?: { content?: string; reasoning_content?: string } }[];
+            };
+            const content = data.choices?.[0]?.message?.content ?? '';
+            return parseDecisionFromText(content);
+          }
+
+          lastStatus = res.status;
+          // Retry without response_format if a custom vLLM build rejects json_object constraint
+          if (res.status === 400 && useJsonResponseFormat && !runpodTarget) {
+            useJsonResponseFormat = false;
+            continue;
+          }
+
+          // RunPod Serverless scale-from-zero warm-up statuses (502/503/504/524 or 400 waiting for worker)
+          const retryable =
+            runpodTarget &&
+            attempt < maxAttempts &&
+            ([400, 502, 503, 504, 524].includes(res.status)) &&
+            deadlineMs - Date.now() > 6000;
+
+          if (retryable) {
+            await new Promise((r) => setTimeout(r, Math.min(8000, attempt * 4000)));
+            continue;
+          }
+          break;
         }
 
-        const data = (await res.json()) as {
-          choices?: { message?: { content?: string } }[];
+        return {
+          action: 'escalate_to_owner',
+          message: `HQ Model API returned HTTP ${lastStatus}; escalated fail-closed.`,
         };
-        return parseDecisionFromText(data.choices?.[0]?.message?.content ?? '');
       } catch (err) {
         return {
           action: 'escalate_to_owner',

@@ -84,6 +84,7 @@ interface SettingsPayload {
     hqEnabled: boolean;
     hqCanActOnScreen: boolean;
     hqCanBlindFillVault: boolean;
+    hqScreenSimpleHumanTasks?: boolean;
     hqSingleSpendCapCents: number;
     hqDailySpendCapCents: number;
     vaSingleSpendCapCents: number;
@@ -188,6 +189,7 @@ export default function PoliciesPage() {
   const [hqEnabled, setHqEnabled] = useState(true);
   const [hqCanActOnScreen, setHqCanActOnScreen] = useState(false);
   const [hqCanBlindFillVault, setHqCanBlindFillVault] = useState(false);
+  const [hqScreenSimpleHumanTasks, setHqScreenSimpleHumanTasks] = useState(false);
   const [hqSingleDollars, setHqSingleDollars] = useState('0.00');
   const [hqDailyDollars, setHqDailyDollars] = useState('0.00');
   const [vaSingleDollars, setVaSingleDollars] = useState('50.00');
@@ -303,6 +305,7 @@ export default function PoliciesPage() {
       setHqEnabled(res.policy.hqEnabled);
       setHqCanActOnScreen(res.policy.hqCanActOnScreen);
       setHqCanBlindFillVault(res.policy.hqCanBlindFillVault);
+      setHqScreenSimpleHumanTasks(Boolean(res.policy.hqScreenSimpleHumanTasks));
       setHqSingleDollars(centsToDollarsInput(res.policy.hqSingleSpendCapCents));
       setHqDailyDollars(centsToDollarsInput(res.policy.hqDailySpendCapCents));
       setVaSingleDollars(centsToDollarsInput(res.policy.vaSingleSpendCapCents));
@@ -362,6 +365,7 @@ export default function PoliciesPage() {
           hqEnabled,
           hqCanActOnScreen,
           hqCanBlindFillVault,
+          hqScreenSimpleHumanTasks,
           hqSingleSpendCapCents: dollarsInputToCents(hqSingleDollars),
           hqDailySpendCapCents: dollarsInputToCents(hqDailyDollars),
           vaSingleSpendCapCents: dollarsInputToCents(vaSingleDollars),
@@ -1003,6 +1007,12 @@ export default function PoliciesPage() {
                 onChange={setHqCanBlindFillVault}
                 label="Allow scoped HQ Vault Blind-Fill"
                 description="HQ can inject domain-scoped logins without ever reading plaintext secrets."
+              />
+              <Switch
+                checked={hqScreenSimpleHumanTasks}
+                onChange={setHqScreenSimpleHumanTasks}
+                label="VA Cost-Shield: screen simple tasks with HQ first"
+                description="Lets your Tier 1 small model (e.g. RunPod Qwen4) handle non-CAPTCHA routine tasks before paging a human VA. CAPTCHAs and passkeys always stay human-only."
               />
               <Switch
                 checked={allowUnmanagedVa}

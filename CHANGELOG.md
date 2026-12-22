@@ -2,6 +2,14 @@
 
 All notable changes to **True Autonomy** are documented in this file.
 
+## [0.6.0] - RunPod Qwen4 GPU Provisioning (REST v2) & VA Cost-Shield Screening
+
+### Added
+- **RunPod Qwen4 GPU Control Plane (`packages/core/src/runpod-profiles.ts`, `packages/server/src/adapters/runpod.ts`)**: Native RunPod REST v2 (`https://api.runpod.io/v2`) provisioning, live GPU pricing/stock/balance lookup, persistent Network Volume creation, Load-Balanced Scale-to-Zero Serverless (`LOAD_BALANCER`, `vllm/vllm-openai:qwen4`, `$0/hr` idle) and On-Demand Secure Cloud Pods (with generated `VLLM_API_KEY` + automatic `stopAt` cost guard), lifecycle controls (`start`/`stop`/`scale_to_zero`/`warm_worker`/`terminate`), and automatic wiring into Tier 1 HQ Supervisor.
+- **VA Cost-Shield Screening (`hqScreenSimpleHumanTasks`)**: Opt-in Policy Gate toggle that lets a fast Tier 1 small model (such as `Qwen/Qwen4-35B-A3B-FP8` or `AWQ-INT4`) screen non-CAPTCHA routine `human_task` items before paging a human VA, while deterministically keeping CAPTCHAs, anti-bot challenges, passkeys, payment cards, KYC, and live browser sessions strictly human-only.
+- **Qwen4 Reasoning & Serverless Cold-Start Resilience (`packages/server/src/adapters/hq-supervisor.ts`)**: Strips `<think>...</think>` reasoning blocks and code fences before JSON validation and retries transient RunPod Serverless scale-from-zero warm-up responses cleanly within the request timeout budget.
+- **Cockpit RunPod Qwen4 UI & CLI (`packages/web/src/components/runpod-qwen-panel.tsx`, `pnpm runpod:qwen4`)**: Live RunPod cost estimator, VA savings comparison, explicit cost confirmation dialog, and one-click GPU provisioning/teardown in `/setup?tab=hq` and terminal CLI.
+
 ## [0.5.0] - Commercial Security, Native Slack & Discord, Inline Editing, Policy Sandbox, & Automated Releases
 
 ### Added

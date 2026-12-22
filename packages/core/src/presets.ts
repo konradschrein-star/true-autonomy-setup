@@ -39,6 +39,7 @@ export interface AutonomyPresetDefinition {
     hqEnabled: boolean;
     hqCanActOnScreen: boolean;
     hqCanBlindFillVault: boolean;
+    hqScreenSimpleHumanTasks: boolean;
     hqSingleSpendCapCents: number;
     hqDailySpendCapCents: number;
     vaSingleSpendCapCents: number;
@@ -124,6 +125,7 @@ export const AUTONOMY_PRESETS: readonly AutonomyPresetDefinition[] = [
       hqEnabled: true,
       hqCanActOnScreen: true,
       hqCanBlindFillVault: true,
+      hqScreenSimpleHumanTasks: true,
       hqSingleSpendCapCents: 25_000, // $250.00
       hqDailySpendCapCents: 100_000, // $1,000.00
       vaSingleSpendCapCents: 50_000, // $500.00
@@ -178,6 +180,7 @@ export const AUTONOMY_PRESETS: readonly AutonomyPresetDefinition[] = [
       hqEnabled: true,
       hqCanActOnScreen: true,
       hqCanBlindFillVault: true,
+      hqScreenSimpleHumanTasks: true,
       hqSingleSpendCapCents: 10_000, // $100.00
       hqDailySpendCapCents: 50_000, // $500.00
       vaSingleSpendCapCents: 25_000, // $250.00
@@ -225,6 +228,7 @@ export const AUTONOMY_PRESETS: readonly AutonomyPresetDefinition[] = [
       hqEnabled: true,
       hqCanActOnScreen: false,
       hqCanBlindFillVault: false,
+      hqScreenSimpleHumanTasks: false,
       hqSingleSpendCapCents: 2_000, // $20.00
       hqDailySpendCapCents: 10_000, // $100.00
       vaSingleSpendCapCents: 10_000, // $100.00
@@ -265,6 +269,7 @@ export const AUTONOMY_PRESETS: readonly AutonomyPresetDefinition[] = [
       hqEnabled: true,
       hqCanActOnScreen: false,
       hqCanBlindFillVault: false,
+      hqScreenSimpleHumanTasks: false,
       hqSingleSpendCapCents: 0,
       hqDailySpendCapCents: 0,
       vaSingleSpendCapCents: 2_500, // $25.00
@@ -333,6 +338,26 @@ export const HQ_PROVIDER_PRESETS: readonly HqProviderPreset[] = [
     provider: 'openai_compatible',
     endpointUrl: 'https://openrouter.ai/api/v1',
     modelName: 'anthropic/claude-sonnet-4.5',
+    requiresApiKey: true,
+  },
+  {
+    id: 'runpod_qwen4_serverless',
+    label: 'RunPod Qwen4 Serverless',
+    tagline: 'Scale-to-zero GPU ($0/hr idle)',
+    adapterKind: 'model_api',
+    provider: 'openai_compatible',
+    endpointUrl: 'https://<ENDPOINT_ID>.api.runpod.ai/v1',
+    modelName: 'Qwen/Qwen4-35B-A3B-FP8',
+    requiresApiKey: true,
+  },
+  {
+    id: 'runpod_qwen4_pod',
+    label: 'RunPod Qwen4 Pod',
+    tagline: 'Dedicated L40S/A40 GPU pod',
+    adapterKind: 'model_api',
+    provider: 'openai_compatible',
+    endpointUrl: 'https://<POD_ID>-8000.proxy.runpod.net/v1',
+    modelName: 'Qwen/Qwen4-35B-A3B-FP8',
     requiresApiKey: true,
   },
   {

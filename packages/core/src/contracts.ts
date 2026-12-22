@@ -219,6 +219,7 @@ export interface TenantPolicySettings {
   hqEnabled: boolean;
   hqCanActOnScreen: boolean;
   hqCanBlindFillVault: boolean;
+  hqScreenSimpleHumanTasks?: boolean;
   hqSingleSpendCapCents: number;
   hqDailySpendCapCents: number;
   vaSingleSpendCapCents: number;

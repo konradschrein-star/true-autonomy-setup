@@ -141,6 +141,31 @@ CREATE TABLE IF NOT EXISTS hq_agent_configs (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS runpod_deployments (
+  tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  api_key_enc TEXT NOT NULL,
+  vllm_api_key_enc TEXT,
+  mode TEXT NOT NULL DEFAULT 'serverless',
+  profile_id TEXT NOT NULL DEFAULT 'qwen4_serverless_fp8',
+  model_name TEXT NOT NULL DEFAULT 'Qwen/Qwen4-35B-A3B-FP8',
+  docker_image TEXT NOT NULL DEFAULT 'vllm/vllm-openai:qwen4',
+  gpu_target TEXT NOT NULL DEFAULT 'ADA_48_PRO',
+  data_center_id TEXT,
+  network_volume_id TEXT,
+  network_volume_size_gb INTEGER NOT NULL DEFAULT 80,
+  resource_id TEXT,
+  endpoint_url TEXT,
+  status TEXT NOT NULL DEFAULT 'configured',
+  estimated_hourly_cents INTEGER NOT NULL DEFAULT 189,
+  estimated_monthly_storage_cents INTEGER NOT NULL DEFAULT 560,
+  auto_stop_hours INTEGER NOT NULL DEFAULT 4,
+  auto_wired_to_hq BOOLEAN NOT NULL DEFAULT TRUE,
+  last_error TEXT,
+  last_synced_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS specialists (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -310,6 +335,7 @@ CREATE TABLE IF NOT EXISTS telegram_message_links (
 
 ALTER TABLE tenant_policy_settings ADD COLUMN IF NOT EXISTS team_profile TEXT NOT NULL DEFAULT 'solo_builder';
 ALTER TABLE tenant_policy_settings ADD COLUMN IF NOT EXISTS autonomy_preset TEXT NOT NULL DEFAULT 'guided';
+ALTER TABLE tenant_policy_settings ADD COLUMN IF NOT EXISTS hq_screen_simple_human_tasks BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret_enc TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE;
@@ -324,7 +350,7 @@ DECLARE
 BEGIN
   FOREACH tbl IN ARRAY ARRAY[
     'agent_api_keys', 'tenant_policy_settings', 'policy_rules', 'standing_sops',
-    'hq_agent_configs', 'specialists', 'channel_configs', 'vault_configs',
+    'hq_agent_configs', 'runpod_deployments', 'specialists', 'channel_configs', 'vault_configs',
     'built_in_vault_items', 'verification_inboxes', 'verification_otps', 'escalations',
     'spend_ledger_entries', 'remote_sessions', 'audit_log', 'telegram_message_links'
   ]

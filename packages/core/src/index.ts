@@ -7,3 +7,4 @@ export * from './audit/audit-ledger.js';
 export * from './escalation/escalation-engine.js';
 export * from './vault/vault-broker.js';
 export * from './presets.js';
+export * from './runpod-profiles.js';

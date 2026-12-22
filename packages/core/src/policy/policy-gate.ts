@@ -159,6 +159,26 @@ function ruleMatches(rule: PolicyRuleDefinition, input: ContactOwnerInput): bool
   return true;
 }
 
+const STRICT_HUMAN_ONLY_TASK_RE =
+  /\b(captcha|recaptcha|hcaptcha|turnstile|altcha|funcaptcha|arkose|cloudflare\s+(challenge|verify|check)|verify\s+you\s+are\s+human|not\s+a\s+robot|anti[- ]?bot|bot\s+check|passkey|webauthn|yubikey|security\s+key|biometric|face\s?id|touch\s?id|fingerprint|kyc|identity\s+verification|passport|driver'?s?\s+license|phone\s+call|voice\s+call|sms\s+code|physical\s+mail|credit\s+card|debit\s+card|cvv|card\s+number|bank\s+wire|notarize)\b/i;
+
+/**
+ * Deterministically classifies whether a `human_task` involves a strict human-only gate
+ * (CAPTCHA, anti-bot challenge, passkey, KYC, payment card, phone call) that no AI model
+ * may ever touch.
+ */
+export function isStrictHumanOnlyTask(input: ContactOwnerInput): boolean {
+  const haystack = [
+    input.summary,
+    input.details ?? '',
+    input.remote_session?.label ?? '',
+    input.login_context?.provider ?? '',
+  ]
+    .join(' ')
+    .trim();
+  return STRICT_HUMAN_ONLY_TASK_RE.test(haystack);
+}
+
 /**
  * Deterministic pre-LLM Policy Gate (Seam S1).
  * Evaluates hard security invariants, rolling spend ceilings, vault domain rules,
@@ -265,11 +285,30 @@ export function evaluatePolicyGate(
     allowHqBlindFill = false;
   }
 
-  // Hard Invariant #4: Human-only walls (CAPTCHAs / anti-bot) & Passkeys never go to HQ AI.
+  // Hard Invariant #4: CAPTCHAs / anti-bot walls & Passkeys NEVER go to HQ AI.
+  // When `hqScreenSimpleHumanTasks` is enabled, non-CAPTCHA simple `human_task` items
+  // can be pre-screened by Tier 1 HQ (e.g., Qwen4) so VAs aren't paged for trivial work.
   if (input.kind === 'human_task') {
-    raiseMinTier('specialist', 'Human-only task (e.g. CAPTCHA) deterministically routed to human tier.');
-    allowHqScreenAction = false;
-    allowHqBlindFill = false;
+    const canPreScreenSimpleTask =
+      settings.hqEnabled &&
+      Boolean(settings.hqScreenSimpleHumanTasks) &&
+      !isStrictHumanOnlyTask(input) &&
+      !input.remote_session;
+
+    if (canPreScreenSimpleTask) {
+      allowHqScreenAction = false;
+      allowHqBlindFill = false;
+      reasons.push(
+        'Non-CAPTCHA simple task routed to Tier 1 HQ small model first (VA cost shield).',
+      );
+    } else {
+      raiseMinTier(
+        'specialist',
+        'Human-only task (e.g. CAPTCHA or live browser handoff) deterministically routed to human tier.',
+      );
+      allowHqScreenAction = false;
+      allowHqBlindFill = false;
+    }
   }
 
   if (input.login_context?.provider === 'passkey') {

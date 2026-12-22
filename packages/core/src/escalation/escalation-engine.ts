@@ -355,6 +355,7 @@ export class EscalationEngine {
       hqEnabled: policyRow?.hqEnabled ?? true,
       hqCanActOnScreen: policyRow?.hqCanActOnScreen ?? false,
       hqCanBlindFillVault: policyRow?.hqCanBlindFillVault ?? false,
+      hqScreenSimpleHumanTasks: policyRow?.hqScreenSimpleHumanTasks ?? false,
       hqSingleSpendCapCents: policyRow?.hqSingleSpendCapCents ?? 0,
       hqDailySpendCapCents: policyRow?.hqDailySpendCapCents ?? 0,
       vaSingleSpendCapCents: policyRow?.vaSingleSpendCapCents ?? 5000,

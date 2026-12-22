@@ -207,9 +207,12 @@ async function main() {
     }
     console.log('[e2e] PASS: /policies Policy Gate Dry-Run Sandbox evaluated live');
 
-    // STEP F: Setup & Agents -> Channels (Slack & Discord) + Team Magic Invite Link
+    // STEP F: Setup & Agents -> HQ RunPod Qwen4 + Channels (Slack & Discord) + Team Magic Invite Link
     await page.goto(`${WEB_URL}/setup?tab=agents`, { waitUntil: 'networkidle' });
     await page.waitForSelector('text=npx');
+    await page.goto(`${WEB_URL}/setup?tab=hq`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('text=RunPod Qwen4 GPU Worker (VA Cost-Shield)');
+    await page.waitForSelector('text=Qwen4-35B-A3B FP8 (Serverless Scale-to-Zero)');
     await page.goto(`${WEB_URL}/setup?tab=channels`, { waitUntil: 'networkidle' });
     await page.waitForSelector('text=Slack (Block Kit buttons or Webhook)');
     await page.waitForSelector('text=Discord rich embed alerts');

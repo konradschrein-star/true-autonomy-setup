@@ -13,7 +13,8 @@ import {
 import { signCockpitSession } from '../src/auth/session-auth.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ChannelDispatcher, EscalationNotificationPayload } from '../src/adapters/channels.js';
-import type { HqAgentAdapter } from '../src/adapters/hq-supervisor.js';
+import { createLiveHqAgentAdapter, type HqAgentAdapter } from '../src/adapters/hq-supervisor.js';
+import type { RunPodAdapter } from '../src/adapters/runpod.js';
 import { createServerRuntime, type ServerRuntime } from '../src/app.js';
 
 describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2E', () => {
@@ -1102,7 +1103,7 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
     };
     expect(presetsJson.teamProfiles.length).toBe(3);
     expect(presetsJson.autonomyPresets.length).toBe(4);
-    expect(presetsJson.hqProviderPresets.length).toBe(5);
+    expect(presetsJson.hqProviderPresets.length).toBe(7);
     expect(presetsJson.sopTemplates.length).toBeGreaterThanOrEqual(4);
     expect(presetsJson.behaviorPreview.length).toBe(8);
 
@@ -1632,5 +1633,269 @@ describe('Seam S5: Owner-Facade HTTP + MCP + Cockpit + Portal + Bark/Telegram E2
       body: JSON.stringify({ confirmSlug: tenantSlug, password: 'StrongPassword!5' }),
     });
     expect(okDel.status).toBe(200);
+  });
+
+  it('provisions RunPod Qwen4 Serverless + Network Volume, auto-wires HQ Supervisor, shields VAs from simple tasks while keeping CAPTCHAs human-only, and strips Qwen4 <think> tags', async () => {
+    const localPg = new PGlite();
+    const localDb = createPgliteDb(localPg);
+    await bootstrapDatabase(localPg);
+
+    let createdVolumeId = '';
+    let createdEndpointId = '';
+    let deletedVolumeId = '';
+    let deletedEndpointId = '';
+    let lastMinWorkers = 0;
+
+    const fakeRunPod: RunPodAdapter = {
+      async getBalance() {
+        return { balanceAmount: 25.5, billingMode: 'PREPAID' };
+      },
+      async getCatalog() {
+        return {
+          balance: { balanceAmount: 25.5, billingMode: 'PREPAID' },
+          profiles: [],
+          storageDatacenters: [{ id: 'EU-RO-1', storage: ['STANDARD'] }],
+          existingVolumes: [],
+          existingEndpoints: [],
+          existingPods: [],
+        };
+      },
+      async createNetworkVolume(_key, params) {
+        createdVolumeId = 'vol_qwen4_test_01';
+        return {
+          id: createdVolumeId,
+          name: params.name,
+          size: params.sizeGb,
+          dataCenter: params.dataCenterId,
+          type: params.type ?? 'STANDARD',
+        };
+      },
+      async deleteNetworkVolume(_key, volId) {
+        deletedVolumeId = volId;
+      },
+      async createQwenServerlessEndpoint(_key, params) {
+        createdEndpointId = 'ep_qwen4_test_01';
+        lastMinWorkers = params.minWorkers ?? 0;
+        return {
+          endpoint: {
+            id: createdEndpointId,
+            name: params.name,
+            type: 'LOAD_BALANCER',
+            workers: { min: lastMinWorkers, max: params.maxWorkers ?? 1, idleTimeout: 60 },
+            requestUrls: { base: `https://${createdEndpointId}.api.runpod.ai` },
+          },
+          openAiBaseUrl: `https://${createdEndpointId}.api.runpod.ai/v1`,
+          gpuTarget: 'ADA_48_PRO,BLACKWELL_96',
+        };
+      },
+      async getEndpoint(_key, id) {
+        return {
+          endpoint: {
+            id,
+            name: 'ta-qwen4',
+            type: 'LOAD_BALANCER',
+            workers: { min: lastMinWorkers, max: 1, idleTimeout: 60 },
+            requestUrls: { base: `https://${id}.api.runpod.ai` },
+          },
+          health: { workers: { idle: lastMinWorkers, ready: lastMinWorkers, running: 0 } },
+        };
+      },
+      async updateEndpointWorkers(_key, id, workers) {
+        if (workers.min !== undefined) lastMinWorkers = workers.min;
+        return {
+          id,
+          name: 'ta-qwen4',
+          type: 'LOAD_BALANCER',
+          workers: { min: lastMinWorkers, max: 1, idleTimeout: 60 },
+        };
+      },
+      async deleteEndpoint(_key, id) {
+        deletedEndpointId = id;
+      },
+      async createQwenPod() {
+        throw new Error('not called');
+      },
+      async getPod() {
+        throw new Error('not called');
+      },
+      async podAction() {
+        throw new Error('not called');
+      },
+      async deletePod() {},
+    };
+
+    // Real createLiveHqAgentAdapter with mocked fetch returning Qwen4 <think> reasoning + JSON!
+    const qwenFetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '<think>This is a simple invoice categorization choice, no VA needed.</think>\n{"action":"resolve","directiveType":"approved","chosenOption":"cloud","message":"Boss: Use Cloud Infrastructure category and continue."}',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    const rpRuntime = createServerRuntime({
+      db: localDb,
+      masterKekHex: generateMasterKekHex(),
+      sessionSecret: 'test-session-secret-with-at-least-32-chars',
+      publicBaseUrl: 'http://localhost:7901',
+      publicApiUrl: 'http://localhost:7900',
+      hqAdapter: createLiveHqAgentAdapter(qwenFetch),
+      runpodAdapter: fakeRunPod,
+    });
+
+    const signupRes = await rpRuntime.app.request('/v1/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'runpod-owner@example.com',
+        password: 'VeryStrongPassword!1',
+        displayName: 'Boss',
+        workspaceName: 'RunPod Ops',
+        ownerDisplayName: 'Boss',
+      }),
+    });
+    const { token } = (await signupRes.json()) as { token: string };
+
+    // Add a human VA so we can verify simple tasks do NOT page them while CAPTCHAs DO
+    await rpRuntime.app.request('/v1/cockpit/specialists', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        displayName: 'Maya VA',
+        email: 'maya@example.com',
+        trustTier: 'vetted_contractor',
+        skills: ['captcha'],
+      }),
+    });
+
+    // 1. Provision RunPod Qwen4 Serverless + 80GB Network Volume + Auto-wire HQ + VA Cost-Shield
+    const provRes = await rpRuntime.app.request('/v1/cockpit/runpod/provision', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        apiKey: 'rpa_fake_test_secret_123456',
+        profileId: 'qwen4_serverless_fp8',
+        dataCenterId: 'EU-RO-1',
+        createVolume: true,
+        autoWireToHq: true,
+        enableVaCostShield: true,
+      }),
+    });
+    expect(provRes.status).toBe(201);
+    const provJson = (await provRes.json()) as {
+      resourceId: string;
+      endpointUrl: string;
+      networkVolumeId: string;
+      autoWiredToHq: boolean;
+    };
+    expect(provJson.resourceId).toBe('ep_qwen4_test_01');
+    expect(provJson.endpointUrl).toBe('https://ep_qwen4_test_01.api.runpod.ai/v1');
+    expect(provJson.networkVolumeId).toBe('vol_qwen4_test_01');
+    expect(createdVolumeId).toBe('vol_qwen4_test_01');
+
+    // Status response never leaks plaintext apiKey
+    const statusRes = await rpRuntime.app.request('/v1/cockpit/runpod/status?refresh=1', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusText = await statusRes.text();
+    expect(statusText).not.toContain('rpa_fake_test_secret_123456');
+
+    // 2. Mint agent key -> simple non-CAPTCHA human_task resolves directly via Qwen4 (<think> stripped)!
+    const keyRes = await rpRuntime.app.request('/v1/cockpit/api-keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'worker-1' }),
+    });
+    const { plaintextKey: agentKey } = (await keyRes.json()) as { plaintextKey: string };
+
+    const simpleRes = await rpRuntime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'simple-va-shield-01',
+        kind: 'human_task',
+        summary: 'Pick the matching accounting category for this invoice',
+        options: [
+          { id: 'cloud', label: 'Cloud Infrastructure' },
+          { id: 'travel', label: 'Travel' },
+        ],
+        wait_seconds: 5,
+      }),
+    });
+    expect(simpleRes.status).toBe(201);
+    const simpleBody = (await simpleRes.json()) as {
+      status: string;
+      directive?: { type: string; chosen_option?: string; message: string };
+    };
+    expect(simpleBody.status).toBe('directive_ready');
+    expect(simpleBody.directive?.chosen_option).toBe('cloud');
+    expect(simpleBody.directive?.message).not.toContain('<think>');
+
+    // 3. CAPTCHA human_task still routes straight to Maya VA (never Qwen4)!
+    const captchaRes = await rpRuntime.app.request('/v1/owner/requests', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotency_key: 'captcha-stays-human-01',
+        kind: 'human_task',
+        summary: 'Solve reCAPTCHA challenge on vendor portal',
+        wait_seconds: 0,
+      }),
+    });
+    expect(captchaRes.status).toBe(201);
+    const captchaBody = (await captchaRes.json()) as { status: string; request_id: string };
+    expect(captchaBody.status).toBe('waiting_for_owner');
+    await new Promise((r) => setTimeout(r, 60));
+
+    const escList = (await (
+      await rpRuntime.app.request('/v1/cockpit/escalations', {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { escalations: { id: string; status: string; assignedTier: string }[] };
+    const captchaRow = escList.escalations.find((e) => e.id === captchaBody.request_id);
+    expect(captchaRow?.assignedTier).toBe('specialist');
+    expect(captchaRow?.status).toBe('awaiting_specialist');
+
+    // 4. Lifecycle warm_worker -> scale_to_zero -> terminate + delete volume + verify audit chain!
+    const warmRes = await rpRuntime.app.request('/v1/cockpit/runpod/action', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'warm_worker' }),
+    });
+    expect(warmRes.status).toBe(200);
+    expect(lastMinWorkers).toBe(1);
+
+    const zeroRes = await rpRuntime.app.request('/v1/cockpit/runpod/action', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'scale_to_zero' }),
+    });
+    expect(zeroRes.status).toBe(200);
+    expect(lastMinWorkers).toBe(0);
+
+    const delRes = await rpRuntime.app.request('/v1/cockpit/runpod?deleteVolume=1', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(delRes.status).toBe(200);
+    expect(deletedEndpointId).toBe('ep_qwen4_test_01');
+    expect(deletedVolumeId).toBe('vol_qwen4_test_01');
+
+    const chainRes = await rpRuntime.app.request('/v1/cockpit/audit/verify', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const chainJson = (await chainRes.json()) as { valid: boolean };
+    expect(chainJson.valid).toBe(true);
+
+    await localPg.close();
   });
 });

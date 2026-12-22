@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
+import { RunPodQwenPanel } from '@/components/runpod-qwen-panel';
 import { useToast } from '@/components/toast';
 import {
   Badge,
@@ -1120,7 +1121,9 @@ export default function SetupPage() {
 
       {/* TAB 2: HQ SUPERVISOR */}
       {!loading && tab === 'hq' ? (
-        <div className="max-w-2xl">
+        <div className="flex flex-col gap-5 max-w-4xl">
+          <RunPodQwenPanel onWired={() => void load()} />
+
           <Panel className="p-5 flex flex-col gap-4">
             <div>
               <h2 className="text-sm font-semibold flex items-center gap-2">

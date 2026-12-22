@@ -9,7 +9,9 @@ import {
   checkMonotonicConfinement,
   evaluateHandback,
   evaluatePolicyGate,
+  isStrictHumanOnlyTask,
 } from '../src/policy/policy-gate.js';
+import { estimateRunPodMonthlyCost } from '../src/runpod-profiles.js';
 
 function baseSettings(
   overrides: Partial<TenantPolicySettings> = {},
@@ -399,5 +401,78 @@ describe('Seam S1: Deterministic PolicyGate', () => {
     );
     expect(totp.code).toMatch(/^\d{6}$/);
     expect(() => generateWrappedTenantDek('not-a-valid-hex-key')).toThrow(/64 hex/);
+  });
+
+  it('VA Cost-Shield routes simple non-CAPTCHA human_task to Tier 1 HQ first while keeping CAPTCHAs and remote browser walls strictly human-only', () => {
+    const simpleTask = baseRequest({
+      kind: 'human_task',
+      summary: 'Pick the right billing category for this software receipt',
+      options: [
+        { id: 'cloud', label: 'Cloud Infrastructure' },
+        { id: 'marketing', label: 'Marketing' },
+        { id: 'travel', label: 'Travel' },
+      ],
+    });
+    expect(isStrictHumanOnlyTask(simpleTask)).toBe(false);
+
+    // Off by default -> goes to specialist
+    const whenOff = evaluatePolicyGate(
+      simpleTask,
+      baseSettings({ hqScreenSimpleHumanTasks: false }),
+      baseSpend(),
+      new Date('2026-12-22T12:00:00Z'),
+    );
+    expect(whenOff.startingTier).toBe('specialist');
+
+    // Enabled -> goes to Tier 1 HQ small model first (VA Cost-Shield!)
+    const whenOn = evaluatePolicyGate(
+      simpleTask,
+      baseSettings({ hqScreenSimpleHumanTasks: true }),
+      baseSpend(),
+      new Date('2026-12-22T12:00:00Z'),
+    );
+    expect(whenOn.startingTier).toBe('hq_agent');
+    expect(whenOn.allowedTiers).toEqual(['hq_agent', 'specialist', 'owner']);
+    expect(whenOn.allowHqScreenAction).toBe(false);
+    expect(whenOn.allowHqBlindFill).toBe(false);
+
+    // CAPTCHA / anti-bot task STILL hard-routes to specialist even with VA Cost-Shield ON!
+    const captchaTask = baseRequest({
+      kind: 'human_task',
+      summary: 'Solve Cloudflare Turnstile CAPTCHA on login page',
+    });
+    expect(isStrictHumanOnlyTask(captchaTask)).toBe(true);
+    const captchaEnv = evaluatePolicyGate(
+      captchaTask,
+      baseSettings({ hqScreenSimpleHumanTasks: true }),
+      baseSpend(),
+      new Date('2026-12-22T12:00:00Z'),
+    );
+    expect(captchaEnv.startingTier).toBe('specialist');
+    expect(captchaEnv.allowedTiers).toEqual(['specialist', 'owner']);
+
+    // Live noVNC screen session attached -> stays human-only
+    const screenTask = baseRequest({
+      kind: 'human_task',
+      summary: 'Click confirm button on live browser tab',
+      remote_session: { mode: 'novnc', rfb_host: '127.0.0.1', rfb_port: 5900 },
+    });
+    const screenEnv = evaluatePolicyGate(
+      screenTask,
+      baseSettings({ hqScreenSimpleHumanTasks: true }),
+      baseSpend(),
+      new Date('2026-12-22T12:00:00Z'),
+    );
+    expect(screenEnv.startingTier).toBe('specialist');
+
+    // RunPod Qwen4 cost estimator sanity checks
+    const slsFp8 = estimateRunPodMonthlyCost({ profileId: 'qwen4_serverless_fp8' });
+    expect(slsFp8.storageMonthlyUsd).toBe(5.6);
+    expect(slsFp8.serverlessMedium500ReqMonthlyUsd).toBeLessThan(15);
+    expect(slsFp8.estimatedMonthlySavingsAt500TasksUsd).toBeGreaterThan(230);
+
+    const podInt4 = estimateRunPodMonthlyCost({ profileId: 'qwen4_pod_int4' });
+    expect(podInt4.storageMonthlyUsd).toBe(3.5);
+    expect(podInt4.podTwoHoursDayMonthlyUsd).toBeLessThan(podInt4.podAlwaysOnMonthlyUsd);
   });
 });
