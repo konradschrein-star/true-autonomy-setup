@@ -235,16 +235,18 @@ export function InboxCredentialsCard({
               ))}
             </Select>
           ) : null}
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            onClick={() => setAdding((v) => !v)}
-            className="h-7 px-2 text-[11px]"
-          >
-            {adding ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-            <span>{adding ? 'Cancel' : 'Add'}</span>
-          </Button>
+          {adding || cred ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setAdding((v) => !v)}
+              className="h-7 px-2 text-[11px]"
+            >
+              {adding ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+              <span>{adding ? 'Cancel' : 'Add'}</span>
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -324,14 +326,23 @@ export function InboxCredentialsCard({
       ) : loading ? (
         <div className="text-xs text-[var(--tx3)] py-1">Loading assigned credentials...</div>
       ) : !cred ? (
-        <div className="rounded-md border border-dashed border-[var(--ln2)] bg-[var(--bg)] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="rounded-md border border-dashed border-[var(--ln2)] bg-[var(--bg)] p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
           <span className="text-[var(--tx2)]">
-            No saved Gmail / login matched in True Autonomy Vault yet. Save it once here (or connect Bitwarden in Policies &amp; Vault) for 1-click Copy &amp; Type.
+            No credentials assigned to this case yet. Assign a Gmail login and optional 2FA TOTP seed here (or connect Bitwarden in Policies &amp; Vault) for 1-click Copy &amp; Type.
           </span>
-          <Button type="button" size="sm" variant="secondary" onClick={() => setAdding(true)}>
+          <button
+            type="button"
+            onClick={() => {
+              if (!newLabel && data?.accountHint) {
+                setNewLabel(data.accountHint);
+              }
+              setAdding(true);
+            }}
+            className="inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-md border border-[#B6E66D] bg-[#D9F99D] text-[#1A2E05] text-xs font-semibold transition-colors cursor-pointer hover:bg-[#CEF584] active:bg-[#BEF264] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A3E635] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--bg)] shrink-0"
+          >
             <Plus className="h-3.5 w-3.5" />
-            Save Gmail &amp; TOTP
-          </Button>
+            <span>Assign new credentials</span>
+          </button>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-2">
