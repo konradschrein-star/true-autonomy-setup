@@ -2713,6 +2713,23 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       .catch(() => []);
     const nonCardItems = permitted.filter((item) => item.itemType !== 'card');
 
+    const GENERIC_HINT_TOKENS = new Set([
+      'gmail',
+      'google',
+      'youtube',
+      'studio',
+      'channel',
+      'deadport',
+      'browser',
+      'profile',
+      'account',
+      'login',
+      'minipc',
+      'mini',
+      'default',
+    ]);
+    const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
     const scored = nonCardItems
       .map((item) => {
         const domainMatched = Boolean(
@@ -2725,12 +2742,44 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
                   item.domain.toLowerCase().includes('youtube.com')))),
         );
         let score = domainMatched ? 50 : 0;
-        const lbl = item.label.toLowerCase();
-        if (lbl && hintHaystack.includes(lbl)) score += 100;
-        for (const tok of lbl.split(/[^a-z0-9@._-]+/).filter((t) => t.length >= 3)) {
-          if (hintHaystack.includes(tok)) score += 20;
+        let hintMatched = false;
+        const lbl = item.label.trim().toLowerCase();
+        if (lbl && hintHaystack.includes(lbl)) {
+          score += 200;
+          hintMatched = true;
         }
-        return { item, domainMatched, score };
+        const parts = lbl
+          .split('|')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        for (const part of parts) {
+          if (part.includes('@') && hintHaystack.includes(part)) {
+            score += 180;
+            hintMatched = true;
+          } else if (part.length >= 3) {
+            const re = new RegExp(`(?<![a-z0-9_-])${escapeRegExp(part)}(?![a-z0-9_-])`, 'i');
+            if (re.test(hintHaystack)) {
+              score += 150;
+              hintMatched = true;
+            }
+          }
+        }
+        for (const tok of lbl.split(/[^a-z0-9@._-]+/).filter((t) => t.length >= 3)) {
+          if (GENERIC_HINT_TOKENS.has(tok)) continue;
+          if (tok.includes('@')) {
+            if (hintHaystack.includes(tok)) {
+              score += 180;
+              hintMatched = true;
+            }
+            continue;
+          }
+          const re = new RegExp(`(?<![a-z0-9_-])${escapeRegExp(tok)}(?![a-z0-9_-])`, 'i');
+          if (re.test(hintHaystack)) {
+            score += 25;
+            hintMatched = true;
+          }
+        }
+        return { item, domainMatched, hintMatched, score };
       })
       .sort((a, b) => b.score - a.score);
 
@@ -2742,9 +2791,16 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
       domainMatched,
     }));
 
+    const domainMatchesCount = scored.filter((entry) => entry.domainMatched).length;
+    const top = scored[0] ?? null;
     const chosen = requestedItemId
       ? scored.find((entry) => entry.item.id === requestedItemId)?.item ?? null
-      : scored[0]?.item ?? null;
+      : top &&
+          (top.hintMatched ||
+            (top.domainMatched && (!accountHint || domainMatchesCount === 1)) ||
+            (!targetDomain && scored.length === 1))
+        ? top.item
+        : null;
 
     if (!chosen) {
       return c.json({
