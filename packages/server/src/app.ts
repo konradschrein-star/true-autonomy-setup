@@ -21,6 +21,7 @@ import {
   decryptWithMasterKey,
   DirectiveTypeSchema,
   domainMatches,
+  domainsRelated,
   encryptTenantSecret,
   encryptWithMasterKey,
   EscalationEngine,
@@ -28,6 +29,7 @@ import {
   estimateRunPodMonthlyCost,
   evaluatePolicyGate,
   generateToken,
+  generateTotpCode,
   generateTotpSecretBase32,
   getRunPodQwenProfile,
   hashPassword,
@@ -2672,6 +2674,144 @@ export function createServerRuntime(options: ServerAppOptions): ServerRuntime {
         403,
       );
     }
+  });
+
+  // Owner-only assigned credential + live TOTP helper for login handoff tickets.
+  // Strictly gated to Owner role (never exposed to Specialist Portal) and unconditionally blocks cards.
+  app.get('/v1/cockpit/escalations/:id/credentials', async (c) => {
+    const auth = await authenticateCockpit(c, { requireOwner: true });
+    if (!auth.ok) return auth.response;
+    const sess = auth.sess;
+
+    const idParsed = UuidSchema.safeParse(c.req.param('id'));
+    if (!idParsed.success) return c.json({ error: 'Invalid escalation ID' }, 400);
+
+    const [escalation] = await db
+      .select()
+      .from(escalations)
+      .where(and(eq(escalations.tenantId, sess.tenantId), eq(escalations.id, idParsed.data)))
+      .limit(1);
+    if (!escalation) return c.json({ error: 'Escalation not found.' }, 404);
+
+    const requestedItemId = c.req.query('itemId')?.trim() || '';
+    const ctx = (escalation.contextJson ?? {}) as {
+      details?: string;
+      accountHint?: string;
+      loginContext?: { accountHint?: string; targetDomain?: string; provider?: string };
+      login_context?: { account_hint?: string; target_domain?: string; provider?: string };
+    };
+    const accountHint =
+      ctx.accountHint ??
+      ctx.loginContext?.accountHint ??
+      ctx.login_context?.account_hint ??
+      null;
+    const targetDomain = escalation.targetDomain ?? null;
+    const hintHaystack = `${accountHint ?? ''} ${escalation.summary} ${ctx.details ?? ''}`.toLowerCase();
+
+    const permitted = await vaultBroker
+      .listPermittedItems(sess.tenantId, 'owner')
+      .catch(() => []);
+    const nonCardItems = permitted.filter((item) => item.itemType !== 'card');
+
+    const scored = nonCardItems
+      .map((item) => {
+        const domainMatched = Boolean(
+          targetDomain &&
+            item.domain &&
+            (domainsRelated(item.domain, targetDomain) ||
+              (targetDomain.toLowerCase().includes('google.com') &&
+                (item.domain.toLowerCase().includes('google.com') ||
+                  item.domain.toLowerCase().includes('gmail.com') ||
+                  item.domain.toLowerCase().includes('youtube.com')))),
+        );
+        let score = domainMatched ? 50 : 0;
+        const lbl = item.label.toLowerCase();
+        if (lbl && hintHaystack.includes(lbl)) score += 100;
+        for (const tok of lbl.split(/[^a-z0-9@._-]+/).filter((t) => t.length >= 3)) {
+          if (hintHaystack.includes(tok)) score += 20;
+        }
+        return { item, domainMatched, score };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const candidates = scored.map(({ item, domainMatched }) => ({
+      id: item.id,
+      label: item.label,
+      domain: item.domain,
+      folder: item.folder,
+      domainMatched,
+    }));
+
+    const chosen = requestedItemId
+      ? scored.find((entry) => entry.item.id === requestedItemId)?.item ?? null
+      : scored[0]?.item ?? null;
+
+    if (!chosen) {
+      return c.json({
+        candidates,
+        credential: null,
+        accountHint,
+        targetDomain,
+      });
+    }
+
+    const secret = await vaultAdapter.getSecret(chosen.id, sess.tenantId).catch(() => null);
+    if (!secret) {
+      return c.json({
+        candidates,
+        credential: null,
+        accountHint,
+        targetDomain,
+      });
+    }
+
+    let totpCode: string | null = null;
+    let totpSecondsRemaining: number | null = null;
+    let totpValidUntil: string | null = null;
+    const hasTotp = Boolean(secret.totpSeed && secret.totpSeed.trim().length > 0);
+    if (secret.totpSeed && secret.totpSeed.trim().length > 0) {
+      try {
+        const generated = generateTotpCode(secret.totpSeed.trim(), now().getTime());
+        totpCode = generated.code;
+        totpSecondsRemaining = generated.secondsRemaining;
+        totpValidUntil = generated.validUntil;
+      } catch {
+        totpCode = null;
+      }
+    }
+
+    await appendAuditEntry(db, {
+      tenantId: sess.tenantId,
+      escalationId: escalation.id,
+      actorKind: 'owner',
+      actorId: sess.userId,
+      eventType: 'vault.owner_credential_viewed',
+      payload: {
+        vaultItemId: chosen.id,
+        label: chosen.label,
+        domain: chosen.domain,
+        hasTotp,
+      },
+    });
+
+    return c.json({
+      candidates,
+      credential: {
+        itemId: chosen.id,
+        label: chosen.label,
+        domain: chosen.domain,
+        folder: chosen.folder,
+        username: secret.username ?? '',
+        password: secret.password ?? '',
+        hasTotp,
+        totpCode,
+        totpSecondsRemaining,
+        totpValidUntil,
+        totpPeriod: 30,
+      },
+      accountHint,
+      targetDomain,
+    });
   });
 
   // Owner Blind-Fill directly from Cockpit Inbox

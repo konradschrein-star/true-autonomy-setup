@@ -4,17 +4,21 @@ import clsx from 'clsx';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bot,
   CheckCircle2,
   Clock,
   Copy,
   ExternalLink,
   FlaskConical,
+  GripVertical,
   History,
   Inbox as InboxIcon,
   KeyRound,
   Maximize2,
   Minimize2,
   Monitor,
+  PanelLeft,
+  PanelRightClose,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -23,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { CockpitShell } from '@/components/cockpit-shell';
+import { InboxCredentialsCard } from '@/components/inbox-credentials-card';
 import { useToast } from '@/components/toast';
 import {
   Badge,
@@ -151,6 +156,14 @@ export default function InboxPage() {
     externalUrl?: string;
   } | null>(null);
   const [fullscreenScreen, setFullscreenScreen] = useState(false);
+  const [splitPct, setSplitPct] = useState<number>(() => {
+    if (typeof window === 'undefined') return 42;
+    const saved = Number(window.localStorage.getItem('ta_inbox_split_pct'));
+    return Number.isFinite(saved) && saved >= 26 && saved <= 72 ? saved : 42;
+  });
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const [showQueueDrawer, setShowQueueDrawer] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [portalLink, setPortalLink] = useState<string | null>(null);
   const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
 
@@ -300,6 +313,7 @@ export default function InboxPage() {
   useEffect(() => {
     setAttachInfo(null);
     setFullscreenScreen(false);
+    setShowQueueDrawer(false);
     setPortalLink(null);
     setMessage('');
     setChosenOption('');
@@ -309,6 +323,34 @@ export default function InboxPage() {
       setTimeline([]);
     }
   }, [selected?.id, loadTimeline]);
+
+  // Draggable T3-Code / Antigravity split-screen divider handler
+  useEffect(() => {
+    if (!draggingSplit) return;
+    const onMove = (e: PointerEvent) => {
+      const box = splitContainerRef.current?.getBoundingClientRect();
+      if (!box || box.width <= 0) return;
+      const rawPct = ((e.clientX - box.left) / box.width) * 100;
+      const clamped = Math.max(26, Math.min(72, Math.round(rawPct * 10) / 10));
+      setSplitPct(clamped);
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      try {
+        window.localStorage.setItem('ta_inbox_split_pct', String(splitPct));
+      } catch {
+        // ignore storage restrictions
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [draggingSplit, splitPct]);
 
   // Keyboard navigation (`j` / `k`) when not typing
   useEffect(() => {
@@ -491,10 +533,13 @@ export default function InboxPage() {
     }
   }
 
+  const isSplitBrowserOpen = Boolean(attachInfo && (attachInfo.embedUrl || attachInfo.externalUrl));
+
   return (
     <CockpitShell
       title="Escalation inbox"
       subtitle="Live agent blockers, login handoffs, spend approvals, and recorded refusals (j/k to navigate)"
+      fullWidth={isSplitBrowserOpen}
       onKillSwitchChanged={() => void loadEscalations()}
       onLiveEvent={() => {
         void loadEscalations();
@@ -502,6 +547,16 @@ export default function InboxPage() {
       }}
       headerActions={
         <div className="flex items-center gap-2">
+          {isSplitBrowserOpen ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setShowQueueDrawer((v) => !v)}
+            >
+              <PanelLeft className="h-3.5 w-3.5" />
+              <span>{showQueueDrawer ? 'Hide queue' : `Queue (${filtered.length})`}</span>
+            </Button>
+          ) : null}
           <Button size="sm" variant="secondary" onClick={() => setSimOpen(true)} disabled={busy}>
             <FlaskConical className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Simulate</span>
@@ -569,82 +624,131 @@ export default function InboxPage() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Queue List */}
-        <Panel
+      {isSplitBrowserOpen && showQueueDrawer ? (
+        <Panel className="mb-4 divide-y divide-[var(--ln)] overflow-hidden max-h-56 overflow-y-auto">
+          {filtered.map((item) => {
+            const isSelected = selected?.id === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSelectedId(item.id);
+                  setShowQueueDrawer(false);
+                }}
+                className={clsx(
+                  'w-full text-left px-3.5 py-2.5 transition-colors cursor-pointer border-l-2 flex items-center justify-between gap-3',
+                  isSelected
+                    ? 'bg-[var(--s2)] border-l-[var(--ac)]'
+                    : 'border-l-transparent hover:bg-[var(--s3)]',
+                )}
+              >
+                <span className="text-xs font-medium text-[var(--tx)] truncate">{item.summary}</span>
+                <span className="text-[11px] text-[var(--tx3)] tabular-nums shrink-0">
+                  {formatRelativeTime(item.createdAt, nowMs)}
+                </span>
+              </button>
+            );
+          })}
+        </Panel>
+      ) : null}
+
+      <div
+        ref={splitContainerRef}
+        className={clsx(
+          isSplitBrowserOpen
+            ? 'flex flex-col lg:flex-row items-stretch gap-3 lg:gap-0'
+            : 'grid grid-cols-1 lg:grid-cols-12 gap-4',
+          draggingSplit && 'select-none cursor-col-resize',
+        )}
+      >
+        {/* Queue List (hidden while split browser workspace is active unless drawer toggled) */}
+        {!isSplitBrowserOpen ? (
+          <Panel
+            className={clsx(
+              'lg:col-span-5 divide-y divide-[var(--ln)] overflow-hidden self-start',
+              mobileShowDetail && selected ? 'hidden lg:block' : 'block',
+            )}
+          >
+            {loading ? (
+              <div className="p-4 flex flex-col gap-3">
+                <Skeleton className="h-20" />
+                <Skeleton className="h-20" />
+                <Skeleton className="h-20" />
+              </div>
+            ) : filtered.length === 0 ? (
+              <EmptyState
+                icon={<InboxIcon className="h-5 w-5" />}
+                title="Queue is clear"
+                description="No escalations match this filter. Connected agents will appear here automatically when they call contact_owner."
+                action={
+                  <Button size="sm" variant="secondary" onClick={() => setSimOpen(true)}>
+                    <FlaskConical className="h-3.5 w-3.5" />
+                    Run dry-run simulation
+                  </Button>
+                }
+              />
+            ) : (
+              filtered.map((item) => {
+                const isSelected = selected?.id === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedId(item.id);
+                      setMobileShowDetail(true);
+                    }}
+                    className={clsx(
+                      'w-full text-left p-3.5 transition-colors cursor-pointer border-l-2',
+                      isSelected
+                        ? 'bg-[var(--s2)] border-l-[var(--ac)]'
+                        : 'border-l-transparent hover:bg-[var(--s3)]',
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <Badge tone={urgencyTone(item.urgency)}>{item.urgency}</Badge>
+                        <Badge tone={statusTone(item.status)}>{formatStatusLabel(item.status)}</Badge>
+                        <Badge tone={item.kind === 'refusal' ? 'bad' : 'neutral'}>
+                          {formatKindLabel(item.kind)}
+                        </Badge>
+                      </div>
+                      {item.requestedSpendCents > 0 ? (
+                        <span className="text-[11px] font-medium text-[var(--tx)] tabular-nums">
+                          {formatCentsUsd(item.requestedSpendCents)}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="text-sm font-medium text-[var(--tx)] line-clamp-2 leading-snug">
+                      {item.summary}
+                    </p>
+                    <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--tx3)] tabular-nums">
+                      <span className="truncate">{formatTierLabel(item.assignedTier)}</span>
+                      <span className="shrink-0">{formatRelativeTime(item.createdAt, nowMs)}</span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </Panel>
+        ) : null}
+
+        {/* Detail Pane (becomes left resizable IDE pane when browser split is open) */}
+        <div
+          style={isSplitBrowserOpen ? { flexBasis: `${splitPct}%` } : undefined}
           className={clsx(
-            'lg:col-span-5 divide-y divide-[var(--ln)] overflow-hidden self-start',
-            mobileShowDetail && selected ? 'hidden lg:block' : 'block',
+            'min-w-0',
+            isSplitBrowserOpen
+              ? 'w-full lg:shrink-0 lg:grow-0'
+              : 'lg:col-span-7',
+            !isSplitBrowserOpen && !mobileShowDetail && selected ? 'hidden lg:block' : 'block',
           )}
         >
-          {loading ? (
-            <div className="p-4 flex flex-col gap-3">
-              <Skeleton className="h-20" />
-              <Skeleton className="h-20" />
-              <Skeleton className="h-20" />
-            </div>
-          ) : filtered.length === 0 ? (
-            <EmptyState
-              icon={<InboxIcon className="h-5 w-5" />}
-              title="Queue is clear"
-              description="No escalations match this filter. Connected agents will appear here automatically when they call contact_owner."
-              action={
-                <Button size="sm" variant="secondary" onClick={() => setSimOpen(true)}>
-                  <FlaskConical className="h-3.5 w-3.5" />
-                  Run dry-run simulation
-                </Button>
-              }
-            />
-          ) : (
-            filtered.map((item) => {
-              const isSelected = selected?.id === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedId(item.id);
-                    setMobileShowDetail(true);
-                  }}
-                  className={clsx(
-                    'w-full text-left p-3.5 transition-colors cursor-pointer border-l-2',
-                    isSelected
-                      ? 'bg-[var(--s2)] border-l-[var(--ac)]'
-                      : 'border-l-transparent hover:bg-[var(--s3)]',
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <Badge tone={urgencyTone(item.urgency)}>{item.urgency}</Badge>
-                      <Badge tone={statusTone(item.status)}>{formatStatusLabel(item.status)}</Badge>
-                      <Badge tone={item.kind === 'refusal' ? 'bad' : 'neutral'}>
-                        {formatKindLabel(item.kind)}
-                      </Badge>
-                    </div>
-                    {item.requestedSpendCents > 0 ? (
-                      <span className="text-[11px] font-medium text-[var(--tx)] tabular-nums">
-                        {formatCentsUsd(item.requestedSpendCents)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="text-sm font-medium text-[var(--tx)] line-clamp-2 leading-snug">
-                    {item.summary}
-                  </p>
-                  <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--tx3)] tabular-nums">
-                    <span className="truncate">{formatTierLabel(item.assignedTier)}</span>
-                    <span className="shrink-0">{formatRelativeTime(item.createdAt, nowMs)}</span>
-                  </div>
-                </button>
-              );
-            })
-          )}
-        </Panel>
-
-        {/* Detail Pane */}
         <Panel
           className={clsx(
-            'lg:col-span-7 p-5 self-start',
-            !mobileShowDetail && selected ? 'hidden lg:block' : 'block',
+            'p-5 self-start',
+            isSplitBrowserOpen && 'lg:max-h-[calc(100vh-145px)] lg:overflow-y-auto',
           )}
         >
           {!selected ? (
@@ -733,26 +837,83 @@ export default function InboxPage() {
                 </div>
               ) : null}
 
-              {selected.remoteSession ? (
-                <div className="rounded-md border border-[var(--ln2)] bg-[var(--s2)] p-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs">
-                    <div className="font-medium flex items-center gap-1.5">
-                      <Monitor className="h-3.5 w-3.5 text-[var(--ac)]" />
-                      {formatRemoteModeLabel(selected.remoteSession.mode)}
+              {/* Primary 1-Click Browser Window + Hand Off to Agent Bar */}
+              {ACTIVE_STATUSES.has(selected.status) ? (
+                <div className="rounded-lg border border-[var(--ln2)] bg-[var(--s2)] p-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="text-xs min-w-0">
+                    <div className="font-semibold text-[var(--tx)] flex items-center gap-1.5">
+                      <Monitor className="h-3.5 w-3.5 text-[var(--ac)] shrink-0" />
+                      <span className="truncate">
+                        {selected.remoteSession
+                          ? selected.remoteSession.label ||
+                            formatRemoteModeLabel(selected.remoteSession.mode)
+                          : 'Browser window control'}
+                      </span>
                     </div>
-                    <div className="text-[var(--tx3)] tabular-nums mt-0.5">
-                      Status: {selected.remoteSession.status}
-                      {selected.targetDomain ? ` | Domain: ${selected.targetDomain}` : ''}
+                    <div className="text-[11px] text-[var(--tx3)] tabular-nums mt-0.5">
+                      {selected.remoteSession ? (
+                        <>
+                          Status: {selected.remoteSession.status}
+                          {selected.targetDomain ? ` | Domain: ${selected.targetDomain}` : ''}
+                        </>
+                      ) : (
+                        'No live remote browser session attached to this ticket.'
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Button size="sm" variant="secondary" onClick={mintPortalLink} disabled={busy}>
-                      <Copy className="h-3.5 w-3.5" />
-                      Copy VA link
-                    </Button>
-                    <Button size="sm" variant="primary" onClick={attachRemote} disabled={busy}>
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      Open screen
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selected.remoteSession ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant={isSplitBrowserOpen ? 'secondary' : 'primary'}
+                          onClick={() => {
+                            if (isSplitBrowserOpen) {
+                              setAttachInfo(null);
+                              setFullscreenScreen(false);
+                            } else {
+                              void attachRemote();
+                            }
+                          }}
+                          disabled={busy}
+                        >
+                          {isSplitBrowserOpen ? (
+                            <>
+                              <PanelRightClose className="h-3.5 w-3.5" />
+                              Close browser window
+                            </>
+                          ) : (
+                            <>
+                              <Monitor className="h-3.5 w-3.5" />
+                              Open browser window
+                            </>
+                          )}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={mintPortalLink}
+                          disabled={busy}
+                          title="Copy single-use specialist link"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          <span className="hidden sm:inline">VA link</span>
+                        </Button>
+                      </>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void resolve(
+                          'handled_externally_resume',
+                          'Signed in and verified. Handing browser control back to agent.',
+                        )
+                      }
+                    >
+                      <Bot className="h-3.5 w-3.5 text-[var(--good)]" />
+                      Hand off to agent
                     </Button>
                   </div>
                 </div>
@@ -772,106 +933,21 @@ export default function InboxPage() {
                 </div>
               ) : null}
 
-              {attachInfo ? (
-                <div
-                  className={clsx(
-                    'rounded-md border border-[var(--ac)] bg-[var(--bg)] overflow-hidden',
-                    fullscreenScreen && 'fixed inset-4 z-50 flex flex-col shadow-2xl',
-                  )}
-                >
-                  {attachInfo.externalUrl ? (
-                    <div className="p-3 text-xs font-mono break-all">
-                      <a
-                        href={attachInfo.externalUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-[var(--ac)] underline"
-                      >
-                        Open external link: {attachInfo.externalUrl}
-                      </a>
-                    </div>
-                  ) : attachInfo.embedUrl ? (
-                    <div className="flex flex-col flex-1 h-full">
-                      <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--ln)] bg-[var(--s1)] text-[11px]">
-                        <span className="font-medium text-[var(--tx2)]">
-                          Live isolated browser stream
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setFullscreenScreen((v) => !v)}
-                          className="h-7 px-2"
-                        >
-                          {fullscreenScreen ? (
-                            <>
-                              <Minimize2 className="h-3.5 w-3.5" />
-                              Exit fullscreen
-                            </>
-                          ) : (
-                            <>
-                              <Maximize2 className="h-3.5 w-3.5" />
-                              Fullscreen
-                            </>
-                          )}
-                        </Button>
-                      </div>
-                      <iframe
-                        key={attachInfo.embedUrl}
-                        src={attachInfo.embedUrl}
-                        title="Owner live remote screen"
-                        className={clsx(
-                          'w-full border-0 bg-[var(--bg)]',
-                          fullscreenScreen ? 'flex-1' : 'h-[360px]',
-                        )}
-                        allow="clipboard-write"
-                      />
-                      <div className="p-2.5 border-t border-[var(--ln)] bg-[var(--s1)] flex flex-wrap items-center gap-2">
-                        <KeyRound className="h-3.5 w-3.5 text-[var(--ac)]" />
-                        {vaultItems.length > 0 ? (
-                          <Select
-                            value={selectedVaultId}
-                            onChange={(e) => setSelectedVaultId(e.target.value)}
-                            className="h-8 w-44 text-xs"
-                          >
-                            {vaultItems.map((v) => (
-                              <option key={v.id} value={v.id}>
-                                {v.label}
-                              </option>
-                            ))}
-                          </Select>
-                        ) : null}
-                        <Button
-                          size="sm"
-                          disabled={busy || !selectedVaultId}
-                          onClick={() => ownerBlindFill('username')}
-                        >
-                          Inject user
-                        </Button>
-                        <Button
-                          size="sm"
-                          disabled={busy || !selectedVaultId}
-                          onClick={() => ownerBlindFill('password')}
-                        >
-                          Inject pass
-                        </Button>
-                        <Button
-                          size="sm"
-                          disabled={busy || !selectedVaultId}
-                          onClick={() => ownerBlindFill('totp')}
-                        >
-                          Inject TOTP
-                        </Button>
-                        <Button
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => ownerBlindFill('email_otp')}
-                        >
-                          Inject email OTP
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
+              {/* Assigned Gmail / Account Credentials + Live TOTP (Owner-only) */}
+              {selected.kind === 'login_required' ||
+              selected.loginProvider ||
+              selected.remoteSession ||
+              isSplitBrowserOpen ? (
+                <InboxCredentialsCard
+                  escalationId={selected.id}
+                  targetDomain={selected.targetDomain}
+                  selectedVaultId={selectedVaultId}
+                  onSelectVaultId={setSelectedVaultId}
+                  canBlindFill={Boolean(attachInfo?.embedUrl)}
+                  busy={busy}
+                  onBlindFill={(field) => void ownerBlindFill(field)}
+                  onVaultUpdated={() => void loadEscalations()}
+                />
               ) : null}
 
               <div className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs">
@@ -1061,6 +1137,191 @@ export default function InboxPage() {
             </div>
           )}
         </Panel>
+        </div>
+
+        {/* Draggable IDE-Style Resizing Divider (T3 Code / Antigravity Split Screen) */}
+        {isSplitBrowserOpen && attachInfo ? (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize ticket and browser split"
+              title="Drag to resize split (double-click to reset)"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setDraggingSplit(true);
+              }}
+              onDoubleClick={() => {
+                setSplitPct(42);
+                try {
+                  window.localStorage.setItem('ta_inbox_split_pct', '42');
+                } catch {}
+              }}
+              className="hidden lg:flex w-3 shrink-0 items-center justify-center cursor-col-resize group select-none"
+            >
+              <div
+                className={clsx(
+                  'w-1 h-16 rounded-full transition-colors flex items-center justify-center',
+                  draggingSplit
+                    ? 'bg-[var(--ac)]'
+                    : 'bg-[var(--ln2)] group-hover:bg-[var(--ac)]',
+                )}
+              >
+                <GripVertical className="h-3.5 w-3.5 text-[var(--tx3)] opacity-0 group-hover:opacity-100" />
+              </div>
+            </div>
+
+            {/* Right Integrated Browser Pane */}
+            <div
+              className={clsx(
+                'flex-1 min-w-0 rounded-lg border border-[var(--ac)] bg-[var(--s1)] overflow-hidden flex flex-col',
+                fullscreenScreen
+                  ? 'fixed inset-3 z-50 shadow-2xl'
+                  : 'h-[580px] lg:h-[calc(100vh-145px)] lg:sticky lg:top-20',
+              )}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[var(--ln)] bg-[var(--s1)] text-xs shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Monitor className="h-3.5 w-3.5 text-[var(--ac)] shrink-0" />
+                  <span className="font-semibold text-[var(--tx)] truncate">
+                    {selected?.remoteSession?.label || 'Live isolated browser window'}
+                  </span>
+                  <Badge tone="good">Interactive</Badge>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {selected && ACTIVE_STATUSES.has(selected.status) ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={busy}
+                      className="h-7 px-2.5 text-[11px]"
+                      onClick={() =>
+                        void resolve(
+                          'handled_externally_resume',
+                          'Signed in and verified. Handing browser control back to agent.',
+                        )
+                      }
+                    >
+                      <Bot className="h-3.5 w-3.5" />
+                      Hand off to agent
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setFullscreenScreen((v) => !v)}
+                    className="h-7 px-2 text-[11px]"
+                  >
+                    {fullscreenScreen ? (
+                      <>
+                        <Minimize2 className="h-3.5 w-3.5" />
+                        Exit fullscreen
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="h-3.5 w-3.5" />
+                        Fullscreen
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setAttachInfo(null);
+                      setFullscreenScreen(false);
+                    }}
+                    className="h-7 px-2 text-[11px]"
+                    title="Close split browser pane"
+                  >
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+
+              {attachInfo.externalUrl ? (
+                <div className="p-4 text-xs font-mono break-all flex-1">
+                  <a
+                    href={attachInfo.externalUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--ac)] underline inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Open external browser link: {attachInfo.externalUrl}
+                  </a>
+                </div>
+              ) : attachInfo.embedUrl ? (
+                <div className="relative flex-1 min-h-0 flex flex-col">
+                  {/* Prevent iframe from swallowing pointer events while dragging the split divider */}
+                  {draggingSplit ? (
+                    <div className="absolute inset-0 z-20 cursor-col-resize bg-transparent" />
+                  ) : null}
+                  <iframe
+                    key={attachInfo.embedUrl}
+                    src={attachInfo.embedUrl}
+                    title="Owner live isolated browser window"
+                    className="w-full flex-1 border-0 bg-[#08090a]"
+                    allow="clipboard-write"
+                  />
+                  <div className="px-3 py-2 border-t border-[var(--ln)] bg-[var(--s1)] flex flex-wrap items-center gap-2 shrink-0">
+                    <KeyRound className="h-3.5 w-3.5 text-[var(--ac)] shrink-0" />
+                    <span className="text-[11px] text-[var(--tx3)] mr-1">Blind-Fill into focus:</span>
+                    {vaultItems.length > 0 ? (
+                      <Select
+                        value={selectedVaultId}
+                        onChange={(e) => setSelectedVaultId(e.target.value)}
+                        className="h-7 w-40 text-[11px]"
+                      >
+                        {vaultItems.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </Select>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 px-2.5 text-[11px]"
+                      disabled={busy || !selectedVaultId}
+                      onClick={() => void ownerBlindFill('username')}
+                    >
+                      Type email
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 px-2.5 text-[11px]"
+                      disabled={busy || !selectedVaultId}
+                      onClick={() => void ownerBlindFill('password')}
+                    >
+                      Type password
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 px-2.5 text-[11px]"
+                      disabled={busy || !selectedVaultId}
+                      onClick={() => void ownerBlindFill('totp')}
+                    >
+                      Type TOTP
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2.5 text-[11px]"
+                      disabled={busy}
+                      onClick={() => void ownerBlindFill('email_otp')}
+                    >
+                      Type email OTP
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </>
+        ) : null}
       </div>
 
       {/* Custom Dry-Run Simulator Modal */}

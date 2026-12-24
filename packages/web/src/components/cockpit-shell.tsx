@@ -124,6 +124,7 @@ export function CockpitShell({
   subtitle,
   headerActions,
   children,
+  fullWidth = false,
   onKillSwitchChanged,
   onLiveEvent,
 }: {
@@ -131,6 +132,7 @@ export function CockpitShell({
   subtitle?: string;
   headerActions?: ReactNode;
   children: ReactNode;
+  fullWidth?: boolean;
   onKillSwitchChanged?: () => void;
   onLiveEvent?: (event: LiveEventPayload) => void;
 }) {
@@ -963,7 +965,12 @@ export function CockpitShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
+        <main
+          className={clsx(
+            'w-full flex-1 p-4 sm:p-6',
+            fullWidth ? 'max-w-none' : 'mx-auto max-w-7xl',
+          )}
+        >
           {authError ? (
             <div className="rounded-lg border border-[var(--bad)] bg-[var(--s1)] p-6 text-center text-xs max-w-md mx-auto mt-10">
               <div className="font-semibold text-[var(--bad)] mb-1">Control plane unavailable</div>
