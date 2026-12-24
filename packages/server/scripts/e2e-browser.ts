@@ -181,6 +181,27 @@ async function main() {
     await page.waitForSelector('text=Auto-resolved', { timeout: 15_000 });
     console.log('[e2e] PASS: 1-click Just Act wizard verified $25 auto-approval live');
 
+    // STEP B2: Re-visiting /get-started on an already-configured workspace shows "You are ready to go" (not another setup!)
+    await page.goto(`${WEB_URL}/get-started`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('text=You are ready to go');
+    const setupHeadingVisible = await page.getByText('Who is in your loop?').isVisible();
+    if (setupHeadingVisible) {
+      throw new Error('Expected Ready-to-Go screen instead of re-starting Step 1 setup.');
+    }
+    // Verify whole-software configurability right inside Quick Setup via direct jump
+    await page.getByRole('button', { name: /Configure Vault & OTP/i }).click();
+    await page.waitForSelector('text=Zero-Knowledge Credential Vault');
+    await page.getByRole('tab', { name: /HQ Brain & RunPod/i }).click();
+    await page.waitForSelector('text=RunPod Qwen4 GPU Worker (VA Cost-Shield)');
+    await page.getByRole('tab', { name: /^Alerts/i }).click();
+    await page.waitForSelector('text=Slack (Block Kit buttons or Webhook)');
+    await page.getByRole('tab', { name: /VAs & Team/i }).click();
+    await page.waitForSelector('text=Generate magic invite link');
+    await page.getByRole('button', { name: /Autonomy & rules/i }).click();
+    await page.getByRole('button', { name: /Customize guardrails, off-hours, rules & SOPs/i }).click();
+    await page.waitForSelector('text=VA Cost-Shield (screen simple tasks with HQ first)');
+    console.log('[e2e] PASS: /get-started shows Ready-to-Go when configured and exposes full software configurator on demand');
+
     // STEP C: Overview Command Center (live analytics + Just Act active)
     await page.goto(`${WEB_URL}/overview`, { waitUntil: 'networkidle' });
     await page.waitForSelector('text=Workspace readiness');
@@ -207,8 +228,10 @@ async function main() {
     }
     console.log('[e2e] PASS: /policies Policy Gate Dry-Run Sandbox evaluated live');
 
-    // STEP F: Setup & Agents -> HQ RunPod Qwen4 + Channels (Slack & Discord) + Team Magic Invite Link
+    // STEP F: Setup & Agents -> Clear Incoming Worker Agents hierarchy + HQ RunPod Qwen4 + Channels (Slack & Discord) + Team Magic Invite Link
     await page.goto(`${WEB_URL}/setup?tab=agents`, { waitUntil: 'networkidle' });
+    await page.waitForSelector('text=Incoming worker agents');
+    await page.waitForSelector('text=Connected worker agents');
     await page.waitForSelector('text=npx');
     await page.goto(`${WEB_URL}/setup?tab=hq`, { waitUntil: 'networkidle' });
     await page.waitForSelector('text=RunPod Qwen4 GPU Worker (VA Cost-Shield)');

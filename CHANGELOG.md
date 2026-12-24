@@ -2,6 +2,13 @@
 
 All notable changes to **True Autonomy** are documented in this file.
 
+## [0.6.1] - Smart Ready-to-Go Screen & All-in-One Quick Setup
+
+### Added
+- **Smart "You are ready to go" Quick Setup State (`packages/web/src/components/quick-setup-ready.tsx`)**: Opening `/get-started` on an already-configured workspace displays a live **"You are ready to go"** status screen (6 live configuration summary cards, inline `$25` live verification test, direct links to `/overview` & `/inbox`, and one-click per-module `Edit` / `Reconfigure setup`) instead of repeating the onboarding setup flow.
+- **Full-Software Configurability Inside Quick Setup (`packages/web/src/components/quick-setup-advanced.tsx`, `packages/web/src/app/get-started/page.tsx`)**: Every True Autonomy subsystem is now configurable directly in Quick Setup: opaque owner facade identity, spend caps, VA Cost-Shield, off-hours/sleep windows, deterministic routing rules, standing SOPs + starter templates, RunPod Qwen4 GPU provisioning, all 6 alert channels (Telegram, Bark, Slack, Discord, Resend, HMAC webhooks), Built-in Vault / Bitwarden `bw serve` + verification email OTP inboxes, VA roster & magic operator invites, and per-agent API key spend/rate quotas + `AGENTS.md` snippet.
+- **Decluttered Setup -> Connect Agents UX (`packages/web/src/app/setup/page.tsx`)**: Shows active **Connected worker agents** first with live badges, adds a clear two-way orientation strip distinguishing **Incoming worker agents** (callers) from **HQ Supervisor** (decision brain, including self-hosted AI OS / Claude / Codex / AGY external runners), and collapses optional per-key spend/rate/webhook inputs cleanly.
+
 ## [0.6.0] - RunPod Qwen4 GPU Provisioning (REST v2) & VA Cost-Shield Screening
 
 ### Added

@@ -3,9 +3,12 @@
 import {
   Activity,
   AlertCircle,
+  ArrowRight,
   BellRing,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Key,
   Link2,
@@ -188,6 +191,7 @@ export default function SetupPage() {
   // API key & per-agent fleet stats state
   const [agentStats, setAgentStats] = useState<Record<string, AgentStatRow>>({});
   const [keyLabel, setKeyLabel] = useState('');
+  const [showAdvancedKeyOpts, setShowAdvancedKeyOpts] = useState(false);
   const [keyWebhookUrl, setKeyWebhookUrl] = useState('');
   const [keyWebhookSecret, setKeyWebhookSecret] = useState('');
   const [keyMaxSpendDollars, setKeyMaxSpendDollars] = useState('');
@@ -868,254 +872,318 @@ export default function SetupPage() {
         </div>
       ) : null}
 
-      {/* TAB 1: CONNECT AGENTS */}
+      {/* TAB 1: CONNECT AGENTS (INCOMING WORKER CALLERS) */}
       {!loading && tab === 'agents' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <Panel className="lg:col-span-5 p-5 flex flex-col gap-4 self-start">
-            <div>
-              <h2 className="text-sm font-semibold flex items-center gap-2">
-                <Key className="h-4 w-4 text-[var(--ac)]" />
-                Agent API keys
-              </h2>
-              <p className="text-xs text-[var(--tx2)] mt-0.5">
-                Keys are SHA-256 hashed at rest and scoped strictly to the opaque Owner facade.
+        <div className="flex flex-col gap-5">
+          {/* Clear 2-Way Direction Orientation Strip */}
+          <Panel className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[var(--tx)] flex items-center gap-2">
+                <span>Incoming worker agents</span>
+                <Badge tone={(data?.apiKeys.length ?? 0) > 0 ? 'good' : 'neutral'} className="tabular-nums">
+                  {data?.apiKeys.length ?? 0} connected
+                </Badge>
+              </div>
+              <p className="text-[11px] text-[var(--tx2)] mt-0.5">
+                These keys let external workers (AI OS, Claude Code, Codex, Antigravity) pause and
+                ask True Autonomy for help. To configure which AI brain answers them (including a
+                self-hosted AI OS / Claude / Codex runner or RunPod Qwen4), open HQ Supervisor.
               </p>
             </div>
+            <Button variant="secondary" size="sm" onClick={() => setTab('hq')}>
+              <Bot className="h-3.5 w-3.5 text-[var(--ac)]" />
+              Open HQ Supervisor
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </Panel>
 
-            <form onSubmit={createApiKey} className="flex flex-col gap-2.5">
-              <Field label="Agent label">
-                <Input
-                  required
-                  placeholder="e.g. claude-code or prod-worker"
-                  value={keyLabel}
-                  onChange={(e) => setKeyLabel(e.target.value)}
-                />
-              </Field>
-              <Field
-                label="Optional callback webhook URL"
-                hint="Receive signed HMAC-SHA256 POST notifications when an escalation resolves."
-              >
-                <Input
-                  type="url"
-                  placeholder="https://worker.example.com/callbacks/owner"
-                  value={keyWebhookUrl}
-                  onChange={(e) => setKeyWebhookUrl(e.target.value)}
-                />
-              </Field>
-              {keyWebhookUrl.trim() ? (
-                <Field label="Webhook HMAC secret (min 16 chars)">
-                  <Input
-                    required
-                    minLength={16}
-                    type="password"
-                    placeholder="High-entropy shared secret"
-                    value={keyWebhookSecret}
-                    onChange={(e) => setKeyWebhookSecret(e.target.value)}
-                  />
-                </Field>
-              ) : null}
-              <div className="grid grid-cols-2 gap-2.5">
-                <Field label="Max spend / req (USD)" hint="Optional cap per key">
-                  <Input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    className="tabular-nums"
-                    placeholder="No key cap"
-                    value={keyMaxSpendDollars}
-                    onChange={(e) => setKeyMaxSpendDollars(e.target.value)}
-                  />
-                </Field>
-                <Field label="Max requests / hour" hint="Optional rate limit">
-                  <Input
-                    type="number"
-                    step="1"
-                    min="1"
-                    className="tabular-nums"
-                    placeholder="Unlimited"
-                    value={keyMaxReqHr}
-                    onChange={(e) => setKeyMaxReqHr(e.target.value)}
-                  />
-                </Field>
-              </div>
-              <Button type="submit" variant="primary" size="sm" className="self-start" disabled={busy}>
-                <Plus className="h-3.5 w-3.5" />
-                Mint API key
-              </Button>
-            </form>
-
-            {newApiKey ? (
-              <div className="rounded-md border border-[var(--good)] bg-[var(--bg)] p-3 text-xs">
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="font-medium text-[var(--good)]">
-                    Copy key now (shown once)
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => void copyText(newApiKey, 'API key')}
-                    className="h-7 px-2"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    Copy
-                  </Button>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-5 flex flex-col gap-5 self-start">
+              {/* Connected Worker Agents FIRST */}
+              <Panel className="p-5 flex flex-col gap-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold flex items-center gap-2">
+                      <Key className="h-4 w-4 text-[var(--ac)]" />
+                      Connected worker agents
+                    </h2>
+                    <p className="text-xs text-[var(--tx2)] mt-0.5">
+                      Active scoped keys calling the opaque Owner facade.
+                    </p>
+                  </div>
                 </div>
-                <div className="font-mono break-all text-[11px] text-[var(--tx)]">{newApiKey}</div>
-              </div>
-            ) : null}
 
-            <div className="space-y-2 pt-2 border-t border-[var(--ln)]">
-              {(data?.apiKeys.length ?? 0) === 0 ? (
-                <div className="text-xs text-[var(--tx3)]">No active agent keys yet.</div>
-              ) : (
-                data?.apiKeys.map((k) => {
-                  const st = agentStats[k.id];
-                  return (
-                    <div
-                      key={k.id}
-                      className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs flex flex-col gap-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="font-medium text-[var(--tx)] flex items-center gap-1.5">
-                            <span>{k.label}</span>
-                            <span className="font-mono text-[11px] text-[var(--tx3)]">
-                              {k.keyPrefix}...
-                            </span>
+                <div className="space-y-2">
+                  {(data?.apiKeys.length ?? 0) === 0 ? (
+                    <div className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs text-[var(--tx3)]">
+                      No connected worker agents yet. Mint your first key below.
+                    </div>
+                  ) : (
+                    data?.apiKeys.map((k) => {
+                      const st = agentStats[k.id];
+                      return (
+                        <div
+                          key={k.id}
+                          className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3 text-xs flex flex-col gap-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-medium text-[var(--tx)] flex items-center gap-1.5">
+                                <span>{k.label}</span>
+                                <span className="font-mono text-[11px] text-[var(--tx3)]">
+                                  {k.keyPrefix}...
+                                </span>
+                                {k.lastUsedAt ? <Badge tone="good">Live</Badge> : null}
+                              </div>
+                              <div className="text-[11px] text-[var(--tx3)] mt-0.5 tabular-nums">
+                                {k.lastUsedAt
+                                  ? `Last used ${formatRelativeTime(k.lastUsedAt, nowMs)}`
+                                  : 'Not called yet'}
+                                {k.webhookUrl ? ` | Webhook active` : ''}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {k.webhookUrl ? (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={busy}
+                                  onClick={() => void testApiKeyWebhook(k.id)}
+                                >
+                                  <Webhook className="h-3.5 w-3.5" />
+                                  Test
+                                </Button>
+                              ) : null}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                aria-label={`Edit ${k.label}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  setEditKey({
+                                    id: k.id,
+                                    label: k.label,
+                                    webhookUrl: k.webhookUrl ?? '',
+                                    webhookSecret: '',
+                                    maxSpendDollars:
+                                      k.maxSpendCents !== null && k.maxSpendCents !== undefined
+                                        ? centsToDollarsInput(k.maxSpendCents)
+                                        : '',
+                                    maxRequestsPerHour:
+                                      k.maxRequestsPerHour !== null &&
+                                      k.maxRequestsPerHour !== undefined
+                                        ? String(k.maxRequestsPerHour)
+                                        : '',
+                                  })
+                                }
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                aria-label={`Revoke ${k.label}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  setPendingDelete({
+                                    path: `/v1/cockpit/api-keys/${k.id}`,
+                                    title: `Revoke API key "${k.label}"?`,
+                                    description:
+                                      'Agents using this key will immediately receive HTTP 401.',
+                                    successText: `Revoked API key ${k.label}.`,
+                                  })
+                                }
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
                           </div>
-                          <div className="text-[11px] text-[var(--tx3)] mt-0.5 tabular-nums">
-                            {k.lastUsedAt
-                              ? `Last used ${formatRelativeTime(k.lastUsedAt, nowMs)}`
-                              : 'Never used yet'}
-                            {k.webhookUrl ? ` | Webhook configured` : ''}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                            <Badge tone="neutral">{st?.totalRequests ?? 0} req</Badge>
+                            {(st?.hqAutoResolved ?? 0) > 0 ? (
+                              <Badge tone="good">{st?.hqAutoResolved} auto</Badge>
+                            ) : null}
+                            {(st?.refusals ?? 0) > 0 ? (
+                              <Badge tone="warn">{st?.refusals} refusals</Badge>
+                            ) : null}
+                            {(st?.spent24hCents ?? 0) > 0 ? (
+                              <Badge tone="neutral">
+                                24h: {formatCentsUsd(st?.spent24hCents ?? 0)}
+                              </Badge>
+                            ) : null}
+                            {k.maxSpendCents !== null && k.maxSpendCents !== undefined ? (
+                              <Badge tone="accent">Cap: {formatCentsUsd(k.maxSpendCents)}</Badge>
+                            ) : null}
+                            {k.maxRequestsPerHour !== null && k.maxRequestsPerHour !== undefined ? (
+                              <Badge tone="accent">{k.maxRequestsPerHour}/hr</Badge>
+                            ) : null}
                           </div>
                         </div>
-                        <div className="flex items-center gap-1">
-                          {k.webhookUrl ? (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={busy}
-                              onClick={() => void testApiKeyWebhook(k.id)}
-                            >
-                              <Webhook className="h-3.5 w-3.5" />
-                              Test
-                            </Button>
-                          ) : null}
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={`Edit ${k.label}`}
-                            disabled={busy}
-                            onClick={() =>
-                              setEditKey({
-                                id: k.id,
-                                label: k.label,
-                                webhookUrl: k.webhookUrl ?? '',
-                                webhookSecret: '',
-                                maxSpendDollars:
-                                  k.maxSpendCents !== null && k.maxSpendCents !== undefined
-                                    ? centsToDollarsInput(k.maxSpendCents)
-                                    : '',
-                                maxRequestsPerHour:
-                                  k.maxRequestsPerHour !== null &&
-                                  k.maxRequestsPerHour !== undefined
-                                    ? String(k.maxRequestsPerHour)
-                                    : '',
-                              })
-                            }
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={`Revoke ${k.label}`}
-                            disabled={busy}
-                            onClick={() =>
-                              setPendingDelete({
-                                path: `/v1/cockpit/api-keys/${k.id}`,
-                                title: `Revoke API key "${k.label}"?`,
-                                description:
-                                  'Agents using this key will immediately receive HTTP 401.',
-                                successText: `Revoked API key ${k.label}.`,
-                              })
-                            }
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
-                        <Badge tone="neutral">{st?.totalRequests ?? 0} req</Badge>
-                        {(st?.hqAutoResolved ?? 0) > 0 ? (
-                          <Badge tone="good">{st?.hqAutoResolved} auto</Badge>
-                        ) : null}
-                        {(st?.refusals ?? 0) > 0 ? (
-                          <Badge tone="warn">{st?.refusals} refusals</Badge>
-                        ) : null}
-                        {(st?.spent24hCents ?? 0) > 0 ? (
-                          <Badge tone="neutral">
-                            24h: {formatCentsUsd(st?.spent24hCents ?? 0)}
-                          </Badge>
-                        ) : null}
-                        {k.maxSpendCents !== null && k.maxSpendCents !== undefined ? (
-                          <Badge tone="accent">Cap: {formatCentsUsd(k.maxSpendCents)}</Badge>
-                        ) : null}
-                        {k.maxRequestsPerHour !== null && k.maxRequestsPerHour !== undefined ? (
-                          <Badge tone="accent">{k.maxRequestsPerHour}/hr</Badge>
-                        ) : null}
+                      );
+                    })
+                  )}
+                </div>
+              </Panel>
+
+              {/* Mint Another Worker Agent Key (clean, optional quotas collapsed) */}
+              <Panel className="p-5 flex flex-col gap-3.5">
+                <div>
+                  <h3 className="text-sm font-semibold">Connect another worker agent</h3>
+                  <p className="text-xs text-[var(--tx2)] mt-0.5">
+                    Mint a SHA-256 hashed key to auto-fill the runtime snippet on the right.
+                  </p>
+                </div>
+
+                <form onSubmit={createApiKey} className="flex flex-col gap-2.5">
+                  <div className="flex gap-2">
+                    <Input
+                      required
+                      placeholder="Agent label (e.g. claude-code or prod-worker)"
+                      value={keyLabel}
+                      onChange={(e) => setKeyLabel(e.target.value)}
+                    />
+                    <Button type="submit" variant="primary" size="sm" disabled={busy}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Mint key
+                    </Button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedKeyOpts((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-[11px] text-[var(--tx3)] hover:text-[var(--tx)] cursor-pointer self-start"
+                  >
+                    {showAdvancedKeyOpts ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                    Optional per-key spend cap, rate limit & callback webhook
+                  </button>
+
+                  {showAdvancedKeyOpts ? (
+                    <div className="flex flex-col gap-2.5 rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3">
+                      <Field
+                        label="Optional callback webhook URL"
+                        hint="Receive signed HMAC-SHA256 POST notifications when an escalation resolves."
+                      >
+                        <Input
+                          type="url"
+                          placeholder="https://worker.example.com/callbacks/owner"
+                          value={keyWebhookUrl}
+                          onChange={(e) => setKeyWebhookUrl(e.target.value)}
+                        />
+                      </Field>
+                      {keyWebhookUrl.trim() ? (
+                        <Field label="Webhook HMAC secret (min 16 chars)">
+                          <Input
+                            required
+                            minLength={16}
+                            type="password"
+                            placeholder="High-entropy shared secret"
+                            value={keyWebhookSecret}
+                            onChange={(e) => setKeyWebhookSecret(e.target.value)}
+                          />
+                        </Field>
+                      ) : null}
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <Field label="Max spend / req (USD)" hint="Optional cap per key">
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            className="tabular-nums"
+                            placeholder="No key cap"
+                            value={keyMaxSpendDollars}
+                            onChange={(e) => setKeyMaxSpendDollars(e.target.value)}
+                          />
+                        </Field>
+                        <Field label="Max requests / hour" hint="Optional rate limit">
+                          <Input
+                            type="number"
+                            step="1"
+                            min="1"
+                            className="tabular-nums"
+                            placeholder="Unlimited"
+                            value={keyMaxReqHr}
+                            onChange={(e) => setKeyMaxReqHr(e.target.value)}
+                          />
+                        </Field>
                       </div>
                     </div>
-                  );
-                })
-              )}
+                  ) : null}
+                </form>
+
+                {newApiKey ? (
+                  <div className="rounded-md border border-[var(--good)] bg-[var(--bg)] p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="font-medium text-[var(--good)]">
+                        Copy key now (shown once)
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => void copyText(newApiKey, 'API key')}
+                        className="h-7 px-2"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy
+                      </Button>
+                    </div>
+                    <div className="font-mono break-all text-[11px] text-[var(--tx)]">{newApiKey}</div>
+                  </div>
+                ) : null}
+              </Panel>
             </div>
-          </Panel>
 
-          <Panel className="lg:col-span-7 p-5 flex flex-col gap-4 self-start">
-            <div>
-              <h2 className="text-sm font-semibold flex items-center gap-2">
-                <Terminal className="h-4 w-4 text-[var(--ac)]" />
-                Copyable client setup
-              </h2>
-              <p className="text-xs text-[var(--tx2)] mt-0.5">
-                Pick your agent runtime. Freshly minted keys are automatically injected below.
-              </p>
-            </div>
-
-            <Tabs<IdeSnippetTab>
-              value={ideTab}
-              onChange={setIdeTab}
-              tabs={[
-                { id: 'claude', label: 'Claude Code' },
-                { id: 'codex', label: 'Codex CLI' },
-                { id: 'cursor', label: 'Cursor' },
-                { id: 'antigravity', label: 'Antigravity' },
-                { id: 'curl', label: 'REST cURL' },
-                { id: 'agents_md', label: 'AGENTS.md' },
-              ]}
-            />
-
-            <div className="flex items-center justify-between gap-2">
+            <Panel className="lg:col-span-7 p-5 flex flex-col gap-4 self-start">
               <div>
-                <div className="text-xs font-medium text-[var(--tx)]">{snippets[ideTab].title}</div>
-                <div className="text-[11px] text-[var(--tx3)]">{snippets[ideTab].hint}</div>
+                <h2 className="text-sm font-semibold flex items-center gap-2">
+                  <Terminal className="h-4 w-4 text-[var(--ac)]" />
+                  Connect a new client runtime
+                </h2>
+                <p className="text-xs text-[var(--tx2)] mt-0.5">
+                  {newApiKey
+                    ? 'Your freshly minted API key is pre-filled below.'
+                    : (data?.apiKeys.length ?? 0) > 0
+                      ? `You already have ${data?.apiKeys.length} connected agent(s). Mint a new key on the left if you want to plug in another machine or runtime.`
+                      : 'Pick your agent runtime. Freshly minted keys are automatically injected below.'}
+                </p>
               </div>
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => void copyText(snippets[ideTab].code, snippets[ideTab].title)}
-              >
-                <Copy className="h-3.5 w-3.5" />
-                Copy
-              </Button>
-            </div>
 
-            <pre className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3.5 text-[11px] font-mono text-[var(--tx2)] overflow-x-auto whitespace-pre-wrap leading-relaxed">
-              {snippets[ideTab].code}
-            </pre>
-          </Panel>
+              <Tabs<IdeSnippetTab>
+                value={ideTab}
+                onChange={setIdeTab}
+                tabs={[
+                  { id: 'claude', label: 'Claude Code' },
+                  { id: 'codex', label: 'Codex CLI' },
+                  { id: 'cursor', label: 'Cursor' },
+                  { id: 'antigravity', label: 'Antigravity' },
+                  { id: 'curl', label: 'REST cURL' },
+                  { id: 'agents_md', label: 'AGENTS.md' },
+                ]}
+              />
+
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-[var(--tx)]">{snippets[ideTab].title}</div>
+                  <div className="text-[11px] text-[var(--tx3)]">{snippets[ideTab].hint}</div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void copyText(snippets[ideTab].code, snippets[ideTab].title)}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy
+                </Button>
+              </div>
+
+              <pre className="rounded-md border border-[var(--ln)] bg-[var(--bg)] p-3.5 text-[11px] font-mono text-[var(--tx2)] overflow-x-auto whitespace-pre-wrap leading-relaxed">
+                {snippets[ideTab].code}
+              </pre>
+            </Panel>
+          </div>
         </div>
       ) : null}
 
@@ -1173,10 +1241,18 @@ export default function SetupPage() {
                 >
                   <option value="model_api">Model API (OpenAI, Ollama, Anthropic, Gemini)</option>
                   <option value="external_runner">
-                    Self-hosted external runner webhook (Codex, Claude Code, AGY, CUA)
+                    Self-hosted external runner webhook (AI OS, Codex, Claude Code, AGY, CUA)
                   </option>
                 </Select>
               </Field>
+              {hqAdapterKind === 'external_runner' ? (
+                <div className="rounded-md border border-[var(--ln2)] bg-[var(--bg)] p-3 text-[11px] text-[var(--tx2)] leading-relaxed">
+                  Use a dedicated, isolated external agent runner (for example an isolated AI OS
+                  Claude/Codex/AGY triage endpoint on localhost) instead of paying per-token API
+                  fees. True Autonomy POSTs the escalation + PolicyEnvelope JSON and enforces every
+                  guardrail deterministically on the returned decision.
+                </div>
+              ) : null}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <Field label="Provider">
                   <Select value={hqProvider} onChange={(e) => setHqProvider(e.target.value)}>
